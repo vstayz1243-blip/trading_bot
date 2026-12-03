@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+
+
+from backtesting.indicators import calculate_indicator_series
+from backtesting.metrics import (
+    calculate_max_drawdown,
+    calculate_sharpe_ratio,
+    calculate_total_return,
+    calculate_win_rate,
+)
+from backtesting.models import (
+    BacktestConfig,
+    BacktestResult,
+    OHLCVBar,
+    OpenPosition,
+    StrategyConfig,
+    Trade,
+)
+from backtesting.strategy import SMARsiStrategy
+
+
+@dataclass(slots=True)
+class _Position:
+    entry_time: datetime
+    entry_price: float
+    quantity: float
+    entry_fee: float
+    entry_notional: float
+
+
+class BacktestEngine:
+    """Runs a long-only backtest on historical OHLCV candles."""
+
+    def __init__(
+        self,
+        strategy_config: StrategyConfig | None = None,
+        backtest_config: BacktestConfig | None = None,
+    ) -> None:
+        self.strategy_config = strategy_config or StrategyConfig()
+        self.backtest_config = backtest_config or BacktestConfig()
+        self.strategy = SMARsiStrategy(self.strategy_config)
+
+    def run(self, bars: list[OHLCVBar]) -> BacktestResult:
+        if not bars:
+            raise ValueError("At least one OHLCV bar is required.")
+
+        indicators = calculate_indicator_series(
+            bars,
+            self.strategy_config,
+        )
+        signals = self.strategy.generate_signals(indicators)
+
+        cash = float(self.backtest_config.initial_capital)
+        position: _Position | None = None
+        trades: list[Trade] = []
+        equity_curve: list[float] = []
+
+        fee_rate = self.backtest_config.fee_rate
+        slippage_rate = self.backtest_config.slippage_rate
+
+        for index, bar in enumerate(bars):
+            # Execute the previous candle's signal at this candle's open.
+            if index > 0:
+                signal = signals.iloc[index - 1]
+
+                if signal == "BUY" and position is None:
+                    execution_price = bar.open * (1.0 + slippage_rate)
+                    quantity = cash / (
+                        execution_price * (1.0 + fee_rate)
+                    )
+
+                    if quantity > 0:
+                        entry_notional = quantity * execution_price
+                        entry_fee = entry_notional * fee_rate
+
+                        cash -= entry_notional + entry_fee
+                        cash = max(cash, 0.0)
+
+                        position = _Position(
+                            entry_time=bar.timestamp,
+                            entry_price=execution_price,
+                            quantity=quantity,
+                            entry_fee=entry_fee,
+                            entry_notional=entry_notional,
+                        )
+
+                elif signal == "SELL" and position is not None:
+                    execution_price = bar.open * (1.0 - slippage_rate)
+                    exit_notional = position.quantity * execution_price
+                    exit_fee = exit_notional * fee_rate
+                    net_exit_proceeds = exit_notional - exit_fee
+
+                    invested_capital = (
+                        position.entry_notional + position.entry_fee
+                    )
+                    pnl = net_exit_proceeds - invested_capital
+
+                    return_pct = (
+                        pnl / invested_capital * 100.0
+                        if invested_capital > 0
+                        else 0.0
+                    )
+
+                    cash += net_exit_proceeds
+
+                    trades.append(
+                        Trade(
+                            entry_time=position.entry_time,
+                            exit_time=bar.timestamp,
+                            entry_price=position.entry_price,
+                            exit_price=execution_price,
+                            quantity=position.quantity,
+                            entry_fee=position.entry_fee,
+                            exit_fee=exit_fee,
+                            pnl=pnl,
+                            return_pct=return_pct,
+                        )
+                    )
+
+                    position = None
+
+            # Mark open positions at their estimated liquidation value.
+            if position is None:
+                equity = cash
+            else:
+                liquidation_price = (
+                    bar.close * (1.0 - slippage_rate)
+                )
+                liquidation_value = (
+                    position.quantity
+                    * liquidation_price
+                    * (1.0 - fee_rate)
+                )
+                equity = cash + liquidation_value
+
+            equity_curve.append(equity)
+
+        open_position = None
+
+        if position is not None:
+            market_price = bars[-1].close
+            liquidation_price = market_price * (1.0 - slippage_rate)
+            liquidation_value = (
+                position.quantity
+                * liquidation_price
+                * (1.0 - fee_rate)
+            )
+            invested_capital = position.entry_notional + position.entry_fee
+
+            open_position = OpenPosition(
+                entry_time=position.entry_time,
+                entry_price=position.entry_price,
+                quantity=position.quantity,
+                entry_fee=position.entry_fee,
+                market_price=market_price,
+                liquidation_value=liquidation_value,
+                unrealized_pnl=liquidation_value - invested_capital,
+            )
+
+        initial_capital = self.backtest_config.initial_capital
+        final_capital = equity_curve[-1]
+
+        total_return_pct = calculate_total_return(
+            initial_capital,
+            final_capital,
+        )
+        max_drawdown_pct = calculate_max_drawdown(equity_curve)
+        sharpe_ratio = calculate_sharpe_ratio(equity_curve)
+        win_rate_pct = calculate_win_rate(trades)
+
+        return BacktestResult(
+            initial_capital=initial_capital,
+            final_capital=final_capital,
+            total_return_pct=total_return_pct,
+            max_drawdown_pct=max_drawdown_pct,
+            sharpe_ratio=sharpe_ratio,
+            win_rate_pct=win_rate_pct,
+            total_trades=len(trades),
+            trades=tuple(trades),
+            equity_curve=tuple(equity_curve),
+            open_position=open_position,
+        )
