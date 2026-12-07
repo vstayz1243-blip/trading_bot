@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from backtesting.models import BacktestConfig, BacktestResult, StrategyConfig
+from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
+
+
+REPORT_SCHEMA_VERSION = 1
+
+
+class BacktestReportError(ValueError):
+    """Raised when a persisted backtest report is invalid or altered."""
+
+
+def save_backtest_report(
+    path: str | Path,
+    *,
+    snapshot: HistoricalDataSnapshot,
+    result: BacktestResult,
+    strategy_config: StrategyConfig,
+    backtest_config: BacktestConfig,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a reproducible backtest result and its exact input identity."""
+    if not isinstance(snapshot, HistoricalDataSnapshot):
+        raise TypeError("snapshot must be a HistoricalDataSnapshot.")
+    if not isinstance(result, BacktestResult):
+        raise TypeError("result must be a BacktestResult.")
+    if not isinstance(strategy_config, StrategyConfig):
+        raise TypeError("strategy_config must be a StrategyConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "generated_at": generated_at.isoformat(),
+        "snapshot": {
+            "ticker": snapshot.metadata.ticker,
+            "interval": snapshot.metadata.interval,
+            "source": snapshot.metadata.source,
+            "captured_at": snapshot.metadata.captured_at.isoformat(),
+            "prices_adjusted": snapshot.metadata.prices_adjusted,
+            "checksum_sha256": snapshot_checksum(snapshot),
+        },
+        "strategy_config": {
+            "sma_fast_period": strategy_config.sma_fast_period,
+            "sma_slow_period": strategy_config.sma_slow_period,
+            "rsi_period": strategy_config.rsi_period,
+            "rsi_entry_level": strategy_config.rsi_entry_level,
+            "rsi_exit_level": strategy_config.rsi_exit_level,
+        },
+        "backtest_config": {
+            "initial_capital": backtest_config.initial_capital,
+            "fee_rate": backtest_config.fee_rate,
+            "slippage_rate": backtest_config.slippage_rate,
+        },
+        "result": _result_to_dict(result),
+    }
+    document = {
+        **payload,
+        "checksum_sha256": _checksum(payload),
+    }
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_backtest_report(path: str | Path) -> dict[str, Any]:
+    """Load a report only if its complete persisted content verifies."""
+    try:
+        with Path(path).open("r", encoding="utf-8") as file:
+            document = json.load(file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BacktestReportError("Backtest report cannot be read.") from exc
+
+    if not isinstance(document, dict):
+        raise BacktestReportError("Backtest report must be a JSON object.")
+
+    checksum = document.get("checksum_sha256")
+    if not isinstance(checksum, str) or len(checksum) != 64:
+        raise BacktestReportError("Backtest report checksum is missing or invalid.")
+
+    payload = {
+        key: value
+        for key, value in document.items()
+        if key != "checksum_sha256"
+    }
+    if _checksum(payload) != checksum:
+        raise BacktestReportError("Backtest report checksum does not match data.")
+    if payload.get("schema_version") != REPORT_SCHEMA_VERSION:
+        raise BacktestReportError("Unsupported backtest report schema version.")
+
+    return payload
+
+
+def _result_to_dict(result: BacktestResult) -> dict[str, Any]:
+    return {
+        "initial_capital": result.initial_capital,
+        "final_capital": result.final_capital,
+        "total_return_pct": result.total_return_pct,
+        "max_drawdown_pct": result.max_drawdown_pct,
+        "sharpe_ratio": result.sharpe_ratio,
+        "win_rate_pct": result.win_rate_pct,
+        "total_trades": result.total_trades,
+        "trades": [
+            {
+                "entry_time": trade.entry_time.isoformat(),
+                "exit_time": trade.exit_time.isoformat(),
+                "entry_price": trade.entry_price,
+                "exit_price": trade.exit_price,
+                "quantity": trade.quantity,
+                "entry_fee": trade.entry_fee,
+                "exit_fee": trade.exit_fee,
+                "pnl": trade.pnl,
+                "return_pct": trade.return_pct,
+            }
+            for trade in result.trades
+        ],
+        "equity_curve": list(result.equity_curve),
+        "open_position": (
+            None
+            if result.open_position is None
+            else {
+                "entry_time": result.open_position.entry_time.isoformat(),
+                "entry_price": result.open_position.entry_price,
+                "quantity": result.open_position.quantity,
+                "entry_fee": result.open_position.entry_fee,
+                "market_price": result.open_position.market_price,
+                "liquidation_value": result.open_position.liquidation_value,
+                "unrealized_pnl": result.open_position.unrealized_pnl,
+            }
+        ),
+    }
+
+
+def _checksum(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _write_text(path: str | Path, content: str) -> Path:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=destination.parent,
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        text=True,
+    )
+    temporary_path = Path(temporary_name)
+
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, destination)
+    except OSError:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+    return destination

@@ -36,7 +36,9 @@ The computing core is an optional subsystem. The trading engine does not start i
 
 - CPU-bound tasks use `ProcessPoolExecutor`; handlers must be module-level, pickleable callables.
 - `AI_ANALYSIS` tasks use an injected asynchronous Ollama client. The core does not create or close that client; its owner controls its lifecycle.
-- CPU task handlers are registered explicitly with `register_cpu_handler`.
+- `BACKTEST` tasks are registered automatically with the module-level,
+  process-safe `backtesting.task_handler.run_backtest_task` handler. Other
+  CPU task handlers are registered explicitly with `register_cpu_handler`.
 - Workers receive task payloads only. They do not receive a Trading 212 client or an order executor.
 - Running process-pool work cannot be forcibly stopped safely. Cancellation is immediate for queued tasks and best-effort for running tasks.
 
@@ -58,6 +60,8 @@ Example setup:
 
 ```python
 from agents.ollama_client import OllamaClient
+from backtesting.models import BacktestConfig, StrategyConfig
+from backtesting.service import BacktestService
 from computing import ComputingOrchestrator, TaskType
 from config.settings import SETTINGS
 
@@ -68,16 +72,68 @@ ollama = OllamaClient(
     max_concurrent=2,
 )
 core = ComputingOrchestrator(llm_client=ollama)
+backtests = BacktestService(core)
 
-# Register a module-level, pickleable function for a CPU task:
-# core.register_cpu_handler(TaskType.BACKTEST, run_backtest)
-
+# Backtests use the built-in process-safe handler:
+# task = await backtests.submit(
+#     bars=historical_bars,
+#     strategy_config=StrategyConfig(
+#         sma_fast_period=10,
+#         sma_slow_period=20,
+#         rsi_period=7,
+#     ),
+#     backtest_config=BacktestConfig(),
+# )
+# result = await backtests.wait_for_result(task.task_id)
+#
 # task = await core.submit_task(TaskType.AI_ANALYSIS, {"prompt": "..."})
 # await core.shutdown()
 # await ollama.close()  # The caller closes the injected Ollama client.
 ```
 
 Do not submit trading execution functions as CPU handlers. The computing core is analysis-only.
+
+### Reproducible historical snapshots
+
+Backtests should receive a locally stored snapshot rather than a fresh provider
+download. `backtesting.snapshots` stores bars with ticker, source, interval,
+adjustment status, capture time, and a SHA-256 integrity checksum. JSON is a
+self-contained snapshot; CSV uses a matching `.csv.metadata.json` sidecar.
+
+```python
+from backtesting.snapshots import load_json_snapshot
+
+snapshot = load_json_snapshot("data/backtests/aapl-1d.json")
+task = await backtests.submit_snapshot(snapshot)
+result = await backtests.wait_for_result(task.task_id)
+```
+
+Persist the completed result with the same snapshot and configurations to make
+later comparisons auditable:
+
+```python
+from backtesting.reporting import save_backtest_report
+
+save_backtest_report(
+    "reports/aapl-1d.json",
+    snapshot=snapshot,
+    result=result,
+    strategy_config=StrategyConfig(),
+    backtest_config=BacktestConfig(),
+)
+```
+
+For a complete offline run from a snapshot to a verified report, use:
+
+```bash
+.venv/bin/python -m backtesting.cli \
+  --snapshot data/backtests/aapl-1d.json \
+  --report reports/aapl-1d.json
+```
+
+The command does not create a broker client, load credentials, or submit an
+order. Strategy and execution assumptions can be overridden with the documented
+CLI options (`--help`).
 
 ## Requirements
 

@@ -18,6 +18,10 @@ def multiply(value, factor):
     return value * factor
 
 
+def fail_with_error(payload):
+    raise ValueError("intentional worker failure")
+
+
 class FakeLLM:
     def __init__(self, response='{"action":"HOLD"}'):
         self.response = response
@@ -232,13 +236,20 @@ def test_orchestrator_marks_worker_errors_as_failed():
             settings=settings,
             resource_manager=AlwaysAvailable(),
         )
+        orchestrator.register_cpu_handler(
+            TaskType.TECHNICAL_ANALYSIS,
+            fail_with_error,
+        )
         try:
-            task = await orchestrator.submit_task(TaskType.BACKTEST, payload={})
+            task = await orchestrator.submit_task(
+                TaskType.TECHNICAL_ANALYSIS,
+                payload={"payload": "test"},
+            )
             async with asyncio.timeout(3):
                 while task.status not in {TaskStatus.FAILED, TaskStatus.COMPLETED}:
                     await asyncio.sleep(0.01)
             assert task.status is TaskStatus.FAILED
-            assert "No CPU handler registered" in task.error
+            assert "intentional worker failure" in task.error
         finally:
             await orchestrator.shutdown()
 

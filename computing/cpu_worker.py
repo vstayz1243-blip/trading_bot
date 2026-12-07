@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from typing import Any, Callable
 
 from config.computing import COMPUTING_SETTINGS, ComputingSettings
@@ -26,7 +27,10 @@ class CPUWorker:
         if isinstance(payload, tuple):
             future = loop.run_in_executor(self._executor, handler, *payload)
         elif isinstance(payload, dict):
-            future = loop.run_in_executor(self._executor, handler, **payload)
+            future = loop.run_in_executor(
+                self._executor,
+                partial(handler, **payload),
+            )
         else:
             future = loop.run_in_executor(self._executor, handler, payload)
 

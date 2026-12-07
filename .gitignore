@@ -34,3 +34,6 @@ execution_state.json
 build/
 dist/
 *.egg-info/
+
+# Development reports
+reports/
