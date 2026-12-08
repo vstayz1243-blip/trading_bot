@@ -132,6 +132,20 @@ save_backtest_report(
 )
 ```
 
+To create a snapshot, download adjusted data from Yahoo Finance once and store
+it locally (`.json`, or `.csv` with a metadata sidecar). Existing files are only
+replaced with `--overwrite`:
+
+```bash
+.venv/bin/python -m backtesting.cli capture \
+  --ticker AAPL --interval 1d --start 2024-01-01 --end 2025-01-01 \
+  --out data/backtests/aapl-1d.json
+```
+
+The snapshot records `source="yahoo_finance"`, `prices_adjusted=true` and the
+UTC capture time. Captured data is local input, not source code: do not commit
+it.
+
 For a complete offline run from a snapshot to a verified report, use:
 
 ```bash
@@ -142,7 +156,9 @@ For a complete offline run from a snapshot to a verified report, use:
 
 The command does not create a broker client, load credentials, or submit an
 order. Strategy and execution assumptions can be overridden with the documented
-CLI options (`--help`).
+CLI options (`--help`). `--timeout` (default 300 seconds) bounds the backtest
+itself: it is passed to the CPU task as `timeout_seconds`, so a backtest that
+runs too long fails with `TaskTimeoutError` instead of blocking shutdown.
 
 ## Requirements
 

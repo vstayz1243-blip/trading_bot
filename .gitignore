@@ -37,3 +37,6 @@ dist/
 
 # Development reports
 reports/
+
+# Locally captured historical market data snapshots
+data/backtests/
