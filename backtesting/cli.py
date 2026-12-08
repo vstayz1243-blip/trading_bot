@@ -76,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rsi-period", type=int, default=14)
     parser.add_argument("--rsi-entry-level", type=float, default=30.0)
     parser.add_argument("--rsi-exit-level", type=float, default=70.0)
+    _add_risk_arguments(parser)
     parser.add_argument(
         "--timeout",
         type=float,
@@ -110,11 +111,7 @@ async def run_backtest(
         rsi_entry_level=args.rsi_entry_level,
         rsi_exit_level=args.rsi_exit_level,
     )
-    backtest_config = BacktestConfig(
-        initial_capital=args.initial_capital,
-        fee_rate=args.fee_rate,
-        slippage_rate=args.slippage_rate,
-    )
+    backtest_config = _backtest_config(args)
     _validate_timeout(args.timeout)
 
     orchestrator = orchestrator_factory()
@@ -143,6 +140,58 @@ async def run_backtest(
         )
     finally:
         await orchestrator.shutdown()
+
+
+def _add_risk_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group(
+        "live-like risk limits",
+        "Optional. Without them the backtest invests all capital and uses "
+        "no stop-loss.",
+    )
+    group.add_argument(
+        "--max-order-value",
+        type=float,
+        help="Maximum entry order value (price x quantity, fees excluded).",
+    )
+    group.add_argument(
+        "--max-position-value",
+        type=float,
+        help="Maximum position value after an entry.",
+    )
+    group.add_argument(
+        "--stop-loss-pct",
+        type=float,
+        help="Stop-loss distance below the entry fill, e.g. 0.05 for 5%%.",
+    )
+    group.add_argument(
+        "--live-risk-limits",
+        action="store_true",
+        help=(
+            "Use the bot's configured RISK_LIMITS for any order or position "
+            "limit not given explicitly. The limits are only read."
+        ),
+    )
+
+
+def _backtest_config(args: argparse.Namespace) -> BacktestConfig:
+    max_order_value = args.max_order_value
+    max_position_value = args.max_position_value
+    if args.live_risk_limits:
+        from config.risk_limits import RISK_LIMITS
+
+        if max_order_value is None:
+            max_order_value = RISK_LIMITS.max_order_value
+        if max_position_value is None:
+            max_position_value = RISK_LIMITS.max_position_value
+
+    return BacktestConfig(
+        initial_capital=args.initial_capital,
+        fee_rate=args.fee_rate,
+        slippage_rate=args.slippage_rate,
+        max_order_value=max_order_value,
+        max_position_value=max_position_value,
+        stop_loss_pct=args.stop_loss_pct,
+    )
 
 
 def _int_list(value: str) -> tuple[int, ...]:
@@ -195,6 +244,7 @@ def _add_grid_arguments(parser: argparse.ArgumentParser, report: str) -> None:
         default=OptimizationObjective.SHARPE_RATIO.value,
     )
     parser.add_argument("--min-train-trades", type=int, default=1)
+    _add_risk_arguments(parser)
 
 
 def _parameter_grid(args: argparse.Namespace) -> ParameterGrid:
@@ -204,14 +254,6 @@ def _parameter_grid(args: argparse.Namespace) -> ParameterGrid:
         rsi_periods=tuple(args.rsi_periods),
         rsi_entry_levels=tuple(args.rsi_entry_levels),
         rsi_exit_levels=tuple(args.rsi_exit_levels),
-    )
-
-
-def _backtest_config(args: argparse.Namespace) -> BacktestConfig:
-    return BacktestConfig(
-        initial_capital=args.initial_capital,
-        fee_rate=args.fee_rate,
-        slippage_rate=args.slippage_rate,
     )
 
 

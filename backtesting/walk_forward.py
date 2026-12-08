@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from backtesting.benchmark import run_buy_and_hold
@@ -232,11 +232,7 @@ def run_walk_forward(
         if best_candidate is not None and capital > 0:
             test_result = BacktestEngine(
                 strategy_config=best_candidate.strategy_config,
-                backtest_config=BacktestConfig(
-                    initial_capital=capital,
-                    fee_rate=backtest_config.fee_rate,
-                    slippage_rate=backtest_config.slippage_rate,
-                ),
+                backtest_config=replace(backtest_config, initial_capital=capital),
             ).run(list(test))
             equity_curve.extend(test_result.equity_curve)
             all_trades.extend(test_result.trades)

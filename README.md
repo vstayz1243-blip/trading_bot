@@ -161,6 +161,35 @@ CLI options (`--help`). `--timeout` (default 300 seconds) bounds the backtest
 itself: it is passed to the CPU task as `timeout_seconds`, so a backtest that
 runs too long fails with `TaskTimeoutError` instead of blocking shutdown.
 
+### Live-like risk limits
+
+By default a backtest invests all available capital on each entry and uses
+no stop-loss. To evaluate what the bot would actually do, `BacktestConfig`
+accepts optional limits that mirror the live risk checks:
+
+- `max_order_value` / `max_position_value` cap the entry notional (price x
+  quantity, fees excluded, as in `RiskManager`); the rest stays cash.
+- `stop_loss_pct` places a stop below the entry fill (the live executor uses
+  5%). When a bar's low reaches the stop, the position is sold at the stop
+  price, or at the open if the bar gaps below it, minus slippage and the
+  exit fee. Such trades have `exit_reason="stop_loss"`. A position entered at
+  a bar's open is already protected for the rest of that bar.
+
+The limits apply to backtests, optimization, walk-forward windows and the
+buy-and-hold benchmark (which never uses a stop). All backtesting CLI
+commands accept `--max-order-value`, `--max-position-value` and
+`--stop-loss-pct`; `--live-risk-limits` reads missing order and position
+limits from `config.risk_limits.RISK_LIMITS` without changing them:
+
+```bash
+.venv/bin/python -m backtesting.cli walk-forward \
+  --snapshot data/backtests/aapl-1d.json \
+  --report reports/aapl-1d-walk-forward-live.json \
+  --initial-capital 1000 --live-risk-limits --stop-loss-pct 0.05
+```
+
+Reports record the limits and each trade's exit reason.
+
 ### Strategy optimization
 
 `backtesting.optimization` runs a grid search over `StrategyConfig`
