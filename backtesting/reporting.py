@@ -9,10 +9,16 @@ from pathlib import Path
 from typing import Any
 
 from backtesting.models import BacktestConfig, BacktestResult, StrategyConfig
+from backtesting.optimization import (
+    OptimizationConfig,
+    OptimizationResult,
+    ParameterGrid,
+)
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
 
 
 REPORT_SCHEMA_VERSION = 1
+OPTIMIZATION_REPORT_TYPE = "strategy_optimization"
 
 
 class BacktestReportError(ValueError):
@@ -45,26 +51,9 @@ def save_backtest_report(
     payload = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "generated_at": generated_at.isoformat(),
-        "snapshot": {
-            "ticker": snapshot.metadata.ticker,
-            "interval": snapshot.metadata.interval,
-            "source": snapshot.metadata.source,
-            "captured_at": snapshot.metadata.captured_at.isoformat(),
-            "prices_adjusted": snapshot.metadata.prices_adjusted,
-            "checksum_sha256": snapshot_checksum(snapshot),
-        },
-        "strategy_config": {
-            "sma_fast_period": strategy_config.sma_fast_period,
-            "sma_slow_period": strategy_config.sma_slow_period,
-            "rsi_period": strategy_config.rsi_period,
-            "rsi_entry_level": strategy_config.rsi_entry_level,
-            "rsi_exit_level": strategy_config.rsi_exit_level,
-        },
-        "backtest_config": {
-            "initial_capital": backtest_config.initial_capital,
-            "fee_rate": backtest_config.fee_rate,
-            "slippage_rate": backtest_config.slippage_rate,
-        },
+        "snapshot": _snapshot_to_dict(snapshot),
+        "strategy_config": _strategy_config_to_dict(strategy_config),
+        "backtest_config": _backtest_config_to_dict(backtest_config),
         "result": _result_to_dict(result),
     }
     document = {
@@ -76,18 +65,119 @@ def save_backtest_report(
 
 def load_backtest_report(path: str | Path) -> dict[str, Any]:
     """Load a report only if its complete persisted content verifies."""
+    return _load_verified_report(path, "Backtest report")
+
+
+def save_optimization_report(
+    path: str | Path,
+    *,
+    snapshot: HistoricalDataSnapshot,
+    result: OptimizationResult,
+    parameter_grid: ParameterGrid,
+    optimization_config: OptimizationConfig,
+    backtest_config: BacktestConfig,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a grid search, its ranking and its out-of-sample result."""
+    if not isinstance(snapshot, HistoricalDataSnapshot):
+        raise TypeError("snapshot must be a HistoricalDataSnapshot.")
+    if not isinstance(result, OptimizationResult):
+        raise TypeError("result must be an OptimizationResult.")
+    if not isinstance(parameter_grid, ParameterGrid):
+        raise TypeError("parameter_grid must be a ParameterGrid.")
+    if not isinstance(optimization_config, OptimizationConfig):
+        raise TypeError("optimization_config must be an OptimizationConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": OPTIMIZATION_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "snapshot": _snapshot_to_dict(snapshot),
+        "parameter_grid": {
+            "sma_fast_periods": list(parameter_grid.sma_fast_periods),
+            "sma_slow_periods": list(parameter_grid.sma_slow_periods),
+            "rsi_periods": list(parameter_grid.rsi_periods),
+            "rsi_entry_levels": list(parameter_grid.rsi_entry_levels),
+            "rsi_exit_levels": list(parameter_grid.rsi_exit_levels),
+        },
+        "optimization_config": {
+            "objective": optimization_config.objective.value,
+            "train_fraction": optimization_config.train_fraction,
+            "min_train_trades": optimization_config.min_train_trades,
+            "max_candidates": optimization_config.max_candidates,
+        },
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "split": {
+            "train_bars": result.train_bars,
+            "test_bars": result.test_bars,
+            "train_end": result.train_end.isoformat(),
+            "test_start": result.test_start.isoformat(),
+        },
+        "candidates": [
+            {
+                "rank": rank,
+                "strategy_config": _strategy_config_to_dict(
+                    candidate.strategy_config
+                ),
+                "score": candidate.score,
+                "eligible": candidate.eligible,
+                "train_summary": {
+                    "total_return_pct": candidate.train_summary.total_return_pct,
+                    "max_drawdown_pct": candidate.train_summary.max_drawdown_pct,
+                    "sharpe_ratio": candidate.train_summary.sharpe_ratio,
+                    "win_rate_pct": candidate.train_summary.win_rate_pct,
+                    "total_trades": candidate.train_summary.total_trades,
+                },
+            }
+            for rank, candidate in enumerate(result.candidates, start=1)
+        ],
+        "best_config": (
+            None
+            if result.best_config is None
+            else _strategy_config_to_dict(result.best_config)
+        ),
+        "out_of_sample_result": (
+            None
+            if result.out_of_sample_result is None
+            else _result_to_dict(result.out_of_sample_result)
+        ),
+    }
+    document = {
+        **payload,
+        "checksum_sha256": _checksum(payload),
+    }
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_optimization_report(path: str | Path) -> dict[str, Any]:
+    """Load an optimization report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Optimization report")
+    if payload.get("report_type") != OPTIMIZATION_REPORT_TYPE:
+        raise BacktestReportError(
+            "Optimization report has an unexpected report type."
+        )
+    return payload
+
+
+def _load_verified_report(path: str | Path, label: str) -> dict[str, Any]:
     try:
         with Path(path).open("r", encoding="utf-8") as file:
             document = json.load(file)
     except (OSError, json.JSONDecodeError) as exc:
-        raise BacktestReportError("Backtest report cannot be read.") from exc
+        raise BacktestReportError(f"{label} cannot be read.") from exc
 
     if not isinstance(document, dict):
-        raise BacktestReportError("Backtest report must be a JSON object.")
+        raise BacktestReportError(f"{label} must be a JSON object.")
 
     checksum = document.get("checksum_sha256")
     if not isinstance(checksum, str) or len(checksum) != 64:
-        raise BacktestReportError("Backtest report checksum is missing or invalid.")
+        raise BacktestReportError(f"{label} checksum is missing or invalid.")
 
     payload = {
         key: value
@@ -95,11 +185,40 @@ def load_backtest_report(path: str | Path) -> dict[str, Any]:
         if key != "checksum_sha256"
     }
     if _checksum(payload) != checksum:
-        raise BacktestReportError("Backtest report checksum does not match data.")
+        raise BacktestReportError(f"{label} checksum does not match data.")
     if payload.get("schema_version") != REPORT_SCHEMA_VERSION:
-        raise BacktestReportError("Unsupported backtest report schema version.")
+        raise BacktestReportError(f"Unsupported {label.lower()} schema version.")
 
     return payload
+
+
+def _snapshot_to_dict(snapshot: HistoricalDataSnapshot) -> dict[str, Any]:
+    return {
+        "ticker": snapshot.metadata.ticker,
+        "interval": snapshot.metadata.interval,
+        "source": snapshot.metadata.source,
+        "captured_at": snapshot.metadata.captured_at.isoformat(),
+        "prices_adjusted": snapshot.metadata.prices_adjusted,
+        "checksum_sha256": snapshot_checksum(snapshot),
+    }
+
+
+def _strategy_config_to_dict(strategy_config: StrategyConfig) -> dict[str, Any]:
+    return {
+        "sma_fast_period": strategy_config.sma_fast_period,
+        "sma_slow_period": strategy_config.sma_slow_period,
+        "rsi_period": strategy_config.rsi_period,
+        "rsi_entry_level": strategy_config.rsi_entry_level,
+        "rsi_exit_level": strategy_config.rsi_exit_level,
+    }
+
+
+def _backtest_config_to_dict(backtest_config: BacktestConfig) -> dict[str, Any]:
+    return {
+        "initial_capital": backtest_config.initial_capital,
+        "fee_rate": backtest_config.fee_rate,
+        "slippage_rate": backtest_config.slippage_rate,
+    }
 
 
 def _result_to_dict(result: BacktestResult) -> dict[str, Any]:

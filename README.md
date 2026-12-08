@@ -192,6 +192,22 @@ result.best_config            # None if no candidate was eligible
 result.out_of_sample_result   # BacktestResult on the test segment
 ```
 
+From the command line, run a grid search on a local snapshot and write a
+verified JSON report (snapshot checksum, grid, ranking of all candidates,
+best configuration and out-of-sample result). Lists are comma-separated;
+`--help` lists all options. `--timeout` defaults to 900 seconds:
+
+```bash
+.venv/bin/python -m backtesting.cli optimize \
+  --snapshot data/backtests/aapl-1d.json \
+  --report reports/aapl-1d-optimization.json \
+  --sma-fast-periods 5,10,20 --sma-slow-periods 30,50 \
+  --rsi-periods 7,14 --objective sharpe_ratio --train-fraction 0.7
+```
+
+Load it with `backtesting.reporting.load_optimization_report`, which rejects
+altered files and reports of another type.
+
 The out-of-sample backtest starts with no indicator history, so its first
 `sma_slow_period` bars cannot produce signals. Choose a test segment that is
 clearly longer than the slowest indicator window. An optimized configuration

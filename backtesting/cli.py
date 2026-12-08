@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
 from backtesting.models import BacktestConfig, OHLCVBar, StrategyConfig
-from backtesting.reporting import save_backtest_report
+from backtesting.optimization import (
+    OptimizationConfig,
+    OptimizationObjective,
+    ParameterGrid,
+)
+from backtesting.reporting import save_backtest_report, save_optimization_report
 from backtesting.service import BacktestService
 from backtesting.snapshots import (
     HistoricalDataMetadata,
@@ -27,6 +32,7 @@ from computing.orchestrator import ComputingOrchestrator
 RESULT_WAIT_GRACE_SECONDS = 5.0
 CAPTURE_COMMAND = "capture"
 CAPTURE_SOURCE = "yahoo_finance"
+OPTIMIZE_COMMAND = "optimize"
 
 
 class HistoricalDataProvider(Protocol):
@@ -103,13 +109,7 @@ async def run_backtest(
         fee_rate=args.fee_rate,
         slippage_rate=args.slippage_rate,
     )
-    if (
-        isinstance(args.timeout, bool)
-        or not isinstance(args.timeout, (int, float))
-        or not math.isfinite(args.timeout)
-        or args.timeout <= 0
-    ):
-        raise ValueError("timeout must be positive and finite.")
+    _validate_timeout(args.timeout)
 
     orchestrator = orchestrator_factory()
     service = BacktestService(orchestrator)
@@ -133,6 +133,132 @@ async def run_backtest(
             snapshot=snapshot,
             result=result,
             strategy_config=strategy_config,
+            backtest_config=backtest_config,
+        )
+    finally:
+        await orchestrator.shutdown()
+
+
+def _int_list(value: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(item) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated integers, got {value!r}"
+        ) from exc
+
+
+def _float_list(value: str) -> tuple[float, ...]:
+    try:
+        return tuple(float(item) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated numbers, got {value!r}"
+        ) from exc
+
+
+def _validate_timeout(timeout: object) -> None:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError("timeout must be positive and finite.")
+
+
+def build_optimize_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli optimize",
+        description=(
+            "Grid-search strategy parameters on a verified local snapshot, "
+            "rank them on the training segment and test the best one on the "
+            "later, unseen test segment."
+        ),
+    )
+    parser.add_argument("--snapshot", required=True, type=Path)
+    parser.add_argument(
+        "--report",
+        required=True,
+        type=Path,
+        help="Output path for the verified JSON optimization report.",
+    )
+    parser.add_argument("--initial-capital", type=float, default=10_000.0)
+    parser.add_argument("--fee-rate", type=float, default=0.001)
+    parser.add_argument("--slippage-rate", type=float, default=0.0005)
+    parser.add_argument("--sma-fast-periods", type=_int_list, default=(10, 20))
+    parser.add_argument("--sma-slow-periods", type=_int_list, default=(50,))
+    parser.add_argument("--rsi-periods", type=_int_list, default=(14,))
+    parser.add_argument("--rsi-entry-levels", type=_float_list, default=(30.0,))
+    parser.add_argument("--rsi-exit-levels", type=_float_list, default=(70.0,))
+    parser.add_argument(
+        "--objective",
+        choices=[objective.value for objective in OptimizationObjective],
+        default=OptimizationObjective.SHARPE_RATIO.value,
+    )
+    parser.add_argument("--train-fraction", type=float, default=0.7)
+    parser.add_argument("--min-train-trades", type=int, default=1)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=900.0,
+        help=(
+            "Maximum seconds the grid search may run. The CPU task is failed "
+            "and its worker processes are terminated when it is exceeded."
+        ),
+    )
+    return parser
+
+
+async def run_optimization(
+    args: argparse.Namespace,
+    orchestrator_factory: Callable[[], ComputingOrchestrator] = ComputingOrchestrator,
+) -> Path:
+    """Run a grid search on a verified snapshot and save a verified report."""
+    snapshot = load_snapshot(args.snapshot)
+    parameter_grid = ParameterGrid(
+        sma_fast_periods=tuple(args.sma_fast_periods),
+        sma_slow_periods=tuple(args.sma_slow_periods),
+        rsi_periods=tuple(args.rsi_periods),
+        rsi_entry_levels=tuple(args.rsi_entry_levels),
+        rsi_exit_levels=tuple(args.rsi_exit_levels),
+    )
+    optimization_config = OptimizationConfig(
+        objective=OptimizationObjective(args.objective),
+        train_fraction=args.train_fraction,
+        min_train_trades=args.min_train_trades,
+    )
+    backtest_config = BacktestConfig(
+        initial_capital=args.initial_capital,
+        fee_rate=args.fee_rate,
+        slippage_rate=args.slippage_rate,
+    )
+    _validate_timeout(args.timeout)
+
+    orchestrator = orchestrator_factory()
+    service = BacktestService(orchestrator)
+
+    try:
+        task = await service.submit_snapshot_optimization(
+            snapshot,
+            parameter_grid,
+            backtest_config=backtest_config,
+            optimization_config=optimization_config,
+            metadata={
+                "requested_by": "backtesting-cli",
+                "timeout_seconds": args.timeout,
+            },
+        )
+        result = await service.wait_for_optimization_result(
+            task.task_id,
+            timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+        )
+        return save_optimization_report(
+            args.report,
+            snapshot=snapshot,
+            result=result,
+            parameter_grid=parameter_grid,
+            optimization_config=optimization_config,
             backtest_config=backtest_config,
         )
     finally:
@@ -228,6 +354,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             capture_parser.error(str(exc))
         print(f"Snapshot captured: {snapshot_path}")
+        return 0
+
+    if arguments and arguments[0] == OPTIMIZE_COMMAND:
+        optimize_parser = build_optimize_parser()
+        optimize_args = optimize_parser.parse_args(arguments[1:])
+        try:
+            report_path = asyncio.run(run_optimization(optimize_args))
+        except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
+            optimize_parser.error(str(exc))
+        print(f"Optimization completed. Verified report: {report_path}")
         return 0
 
     parser = build_parser()
