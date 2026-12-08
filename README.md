@@ -238,9 +238,12 @@ best configuration and out-of-sample result). Lists are comma-separated;
 Load it with `backtesting.reporting.load_optimization_report`, which rejects
 altered files and reports of another type.
 
-The out-of-sample backtest starts with no indicator history, so its first
-`sma_slow_period` bars cannot produce signals. Choose a test segment that is
-clearly longer than the slowest indicator window. An optimized configuration
+Out-of-sample backtests are warmed up with the preceding training bars
+(`BacktestEngine.run(bars, warmup_bars=...)`): these bars only feed the
+indicators and are neither traded nor counted, so even an indicator window
+longer than the test segment can trade from its first bar. The signal of the
+last warm-up bar is executed at the first test bar's open, as the live bot
+would act on the previous candle. An optimized configuration
 is a research result, not a trading signal; it does not change the live bot's
 settings.
 
@@ -258,7 +261,8 @@ The test windows are chained into one out-of-sample equity curve; each
 window starts with the previous window's ending capital. A position still
 open at a window's end is valued at its liquidation value (close minus
 slippage and exit fee) and carried forward as cash. Windows without an
-eligible candidate stay in cash. The result also reports:
+eligible candidate stay in cash. Each test backtest is warmed up with its
+window's training bars (see above). The result also reports:
 
 - a **buy-and-hold benchmark** over the same out-of-sample range, with the
   same fees and slippage (`excess_return_pct` is the difference in points);

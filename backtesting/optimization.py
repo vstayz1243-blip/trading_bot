@@ -4,7 +4,8 @@ The historical bars are split chronologically into a training segment and a
 later test segment. Every parameter candidate is backtested on the training
 segment only; the best candidate is then evaluated once on the unseen test
 segment. The test segment never influences the candidate ranking, so the
-out-of-sample result is free of look-ahead bias.
+out-of-sample result is free of look-ahead bias. The training bars warm up
+the indicators for the test backtest without being traded or counted.
 """
 
 from __future__ import annotations
@@ -290,7 +291,7 @@ def run_grid_search(
         out_of_sample_result = BacktestEngine(
             strategy_config=best_config,
             backtest_config=backtest_config,
-        ).run(list(test_bars))
+        ).run(list(train_bars + test_bars), warmup_bars=len(train_bars))
 
     return OptimizationResult(
         objective=objective,

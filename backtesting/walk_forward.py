@@ -6,6 +6,10 @@ the test segment that immediately follows it. Test segments never overlap
 and always lie after their training data, so every out-of-sample bar is
 evaluated with parameters chosen without knowledge of that bar.
 
+Each test backtest is warmed up with its window's training bars: they feed
+the indicators but are never traded or counted, so long indicator windows
+can still trade from the first test bar.
+
 The test segments are chained into one out-of-sample equity curve: each
 window starts with the capital the previous window ended with. A position
 still open at the end of a window is valued at its estimated liquidation
@@ -217,6 +221,11 @@ def run_walk_forward(
     for index, window in enumerate(bounds):
         train = bars[window.train_start:window.train_end]
         test = bars[window.test_start:window.test_end]
+        # The training bars precede the test window and warm up the
+        # indicators, so the chosen parameters can trade from the first
+        # test bar. Nothing is traded or counted on them.
+        test_with_warmup = bars[window.train_start:window.test_end]
+        warmup_bars = window.test_start - window.train_start
         ranked = rank_candidates(
             train,
             candidates,
@@ -233,7 +242,7 @@ def run_walk_forward(
             test_result = BacktestEngine(
                 strategy_config=best_candidate.strategy_config,
                 backtest_config=replace(backtest_config, initial_capital=capital),
-            ).run(list(test))
+            ).run(list(test_with_warmup), warmup_bars=warmup_bars)
             equity_curve.extend(test_result.equity_curve)
             all_trades.extend(test_result.trades)
             capital = test_result.final_capital

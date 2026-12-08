@@ -44,9 +44,30 @@ class BacktestEngine:
         self.backtest_config = backtest_config or BacktestConfig()
         self.strategy = SMARsiStrategy(self.strategy_config)
 
-    def run(self, bars: list[OHLCVBar]) -> BacktestResult:
+    def run(
+        self,
+        bars: list[OHLCVBar],
+        warmup_bars: int = 0,
+    ) -> BacktestResult:
+        """Run the backtest.
+
+        The first ``warmup_bars`` bars only feed the indicators: no order is
+        executed on them and they are not part of the equity curve or the
+        metrics. The signal of the last warm-up bar is executed at the open
+        of the first trading bar, as a live bot would act on the previous
+        candle. Indicators stay causal, so warm-up bars never see later data.
+        """
         if not bars:
             raise ValueError("At least one OHLCV bar is required.")
+
+        if (
+            isinstance(warmup_bars, bool)
+            or not isinstance(warmup_bars, int)
+            or not 0 <= warmup_bars < len(bars)
+        ):
+            raise ValueError(
+                "warmup_bars must be an integer between 0 and len(bars) - 1."
+            )
 
         indicators = calculate_indicator_series(
             bars,
@@ -102,7 +123,8 @@ class BacktestEngine:
             )
             return net_exit_proceeds
 
-        for index, bar in enumerate(bars):
+        for index in range(warmup_bars, len(bars)):
+            bar = bars[index]
             # Execute the previous candle's signal at this candle's open.
             if index > 0:
                 signal = signals.iloc[index - 1]

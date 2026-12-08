@@ -153,8 +153,10 @@ def test_grid_search_ranks_on_training_data_and_tests_best_out_of_sample():
     )
 
     expected_test = BacktestEngine(result.best_config, backtest_config).run(
-        bars[120:]
+        bars,
+        warmup_bars=120,
     )
+    assert len(result.out_of_sample_result.equity_curve) == 80
     assert result.out_of_sample_result == expected_test
 
 

@@ -351,7 +351,10 @@ def test_walk_forward_applies_limits_in_every_window():
                 max_order_value=500.0,
                 stop_loss_pct=0.02,
             ),
-        ).run(bars[bounds.test_start:bounds.test_end])
+        ).run(
+            bars[bounds.train_start:bounds.test_end],
+            warmup_bars=bounds.test_start - bounds.train_start,
+        )
         assert window.test_result == expected
         for trade in window.test_result.trades:
             assert trade.quantity * trade.entry_price <= 500.0 + 1e-6
