@@ -80,6 +80,10 @@ class BacktestConfig:
     initial_capital: float = 10_000.0
     fee_rate: float = 0.001
     slippage_rate: float = 0.0005
+    # Optional live-like limits. None keeps the historical all-in behaviour.
+    max_order_value: float | None = None
+    max_position_value: float | None = None
+    stop_loss_pct: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -102,6 +106,37 @@ class BacktestConfig:
             ):
                 raise ValueError(f"{name} must be finite and between 0 and 1.")
 
+        for name, value in (
+            ("max_order_value", self.max_order_value),
+            ("max_position_value", self.max_position_value),
+        ):
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value < float("inf")
+            ):
+                raise ValueError(f"{name} must be positive and finite or None.")
+
+        if self.stop_loss_pct is not None and (
+            isinstance(self.stop_loss_pct, bool)
+            or not isinstance(self.stop_loss_pct, (int, float))
+            or not 0 < self.stop_loss_pct < 1
+        ):
+            raise ValueError("stop_loss_pct must be between 0 and 1 or None.")
+
+    @property
+    def max_entry_notional(self) -> float | None:
+        """Largest entry notional (excluding fees) the limits allow."""
+        limits = [
+            value
+            for value in (self.max_order_value, self.max_position_value)
+            if value is not None
+        ]
+        return min(limits) if limits else None
+
+
+TRADE_EXIT_REASONS = frozenset({"signal", "stop_loss"})
+
 
 @dataclass(frozen=True, slots=True)
 class Trade:
@@ -114,8 +149,14 @@ class Trade:
     exit_fee: float
     pnl: float
     return_pct: float
+    exit_reason: str = "signal"
 
     def __post_init__(self) -> None:
+        if self.exit_reason not in TRADE_EXIT_REASONS:
+            raise ValueError(
+                f"exit_reason must be one of {sorted(TRADE_EXIT_REASONS)}."
+            )
+
         if self.exit_time < self.entry_time:
             raise ValueError("Trade exit cannot precede entry.")
 

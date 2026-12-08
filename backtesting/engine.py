@@ -29,6 +29,7 @@ class _Position:
     quantity: float
     entry_fee: float
     entry_notional: float
+    stop_price: float | None
 
 
 class BacktestEngine:
@@ -60,6 +61,46 @@ class BacktestEngine:
 
         fee_rate = self.backtest_config.fee_rate
         slippage_rate = self.backtest_config.slippage_rate
+        max_entry_notional = self.backtest_config.max_entry_notional
+        stop_loss_pct = self.backtest_config.stop_loss_pct
+
+        def close_position(
+            open_position: _Position,
+            bar: OHLCVBar,
+            raw_exit_price: float,
+            exit_reason: str,
+        ) -> float:
+            execution_price = raw_exit_price * (1.0 - slippage_rate)
+            exit_notional = open_position.quantity * execution_price
+            exit_fee = exit_notional * fee_rate
+            net_exit_proceeds = exit_notional - exit_fee
+
+            invested_capital = (
+                open_position.entry_notional + open_position.entry_fee
+            )
+            pnl = net_exit_proceeds - invested_capital
+
+            return_pct = (
+                pnl / invested_capital * 100.0
+                if invested_capital > 0
+                else 0.0
+            )
+
+            trades.append(
+                Trade(
+                    entry_time=open_position.entry_time,
+                    exit_time=bar.timestamp,
+                    entry_price=open_position.entry_price,
+                    exit_price=execution_price,
+                    quantity=open_position.quantity,
+                    entry_fee=open_position.entry_fee,
+                    exit_fee=exit_fee,
+                    pnl=pnl,
+                    return_pct=return_pct,
+                    exit_reason=exit_reason,
+                )
+            )
+            return net_exit_proceeds
 
         for index, bar in enumerate(bars):
             # Execute the previous candle's signal at this candle's open.
@@ -71,6 +112,13 @@ class BacktestEngine:
                     quantity = cash / (
                         execution_price * (1.0 + fee_rate)
                     )
+                    if max_entry_notional is not None:
+                        # Live limits cap the order value (price x quantity,
+                        # fees excluded); the rest of the capital stays cash.
+                        quantity = min(
+                            quantity,
+                            max_entry_notional / execution_price,
+                        )
 
                     if quantity > 0:
                         entry_notional = quantity * execution_price
@@ -85,42 +133,29 @@ class BacktestEngine:
                             quantity=quantity,
                             entry_fee=entry_fee,
                             entry_notional=entry_notional,
+                            stop_price=(
+                                execution_price * (1.0 - stop_loss_pct)
+                                if stop_loss_pct is not None
+                                else None
+                            ),
                         )
 
                 elif signal == "SELL" and position is not None:
-                    execution_price = bar.open * (1.0 - slippage_rate)
-                    exit_notional = position.quantity * execution_price
-                    exit_fee = exit_notional * fee_rate
-                    net_exit_proceeds = exit_notional - exit_fee
-
-                    invested_capital = (
-                        position.entry_notional + position.entry_fee
-                    )
-                    pnl = net_exit_proceeds - invested_capital
-
-                    return_pct = (
-                        pnl / invested_capital * 100.0
-                        if invested_capital > 0
-                        else 0.0
-                    )
-
-                    cash += net_exit_proceeds
-
-                    trades.append(
-                        Trade(
-                            entry_time=position.entry_time,
-                            exit_time=bar.timestamp,
-                            entry_price=position.entry_price,
-                            exit_price=execution_price,
-                            quantity=position.quantity,
-                            entry_fee=position.entry_fee,
-                            exit_fee=exit_fee,
-                            pnl=pnl,
-                            return_pct=return_pct,
-                        )
-                    )
-
+                    cash += close_position(position, bar, bar.open, "signal")
                     position = None
+
+            # A resting stop order: a gap below the stop fills at the open,
+            # otherwise the stop fills at its price once the low reaches it.
+            # A position entered at this open is protected for the rest of
+            # the bar (its stop lies below the entry, hence below the open).
+            if (
+                position is not None
+                and position.stop_price is not None
+                and bar.low <= position.stop_price
+            ):
+                stop_fill = min(bar.open, position.stop_price)
+                cash += close_position(position, bar, stop_fill, "stop_loss")
+                position = None
 
             # Mark open positions at their estimated liquidation value.
             if position is None:

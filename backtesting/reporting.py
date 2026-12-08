@@ -337,6 +337,9 @@ def _backtest_config_to_dict(backtest_config: BacktestConfig) -> dict[str, Any]:
         "initial_capital": backtest_config.initial_capital,
         "fee_rate": backtest_config.fee_rate,
         "slippage_rate": backtest_config.slippage_rate,
+        "max_order_value": backtest_config.max_order_value,
+        "max_position_value": backtest_config.max_position_value,
+        "stop_loss_pct": backtest_config.stop_loss_pct,
     }
 
 
@@ -360,6 +363,7 @@ def _result_to_dict(result: BacktestResult) -> dict[str, Any]:
                 "exit_fee": trade.exit_fee,
                 "pnl": trade.pnl,
                 "return_pct": trade.return_pct,
+                "exit_reason": trade.exit_reason,
             }
             for trade in result.trades
         ],

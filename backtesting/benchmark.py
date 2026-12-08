@@ -25,7 +25,9 @@ def run_buy_and_hold(
 
     Uses the same fee and slippage assumptions as the backtest engine: the
     entry pays slippage and fees, and every bar is marked at its estimated
-    liquidation value (close minus slippage and the exit fee).
+    liquidation value (close minus slippage and the exit fee). Order and
+    position limits cap the invested amount as in the engine; the rest stays
+    cash. The passive benchmark never uses a stop-loss.
     """
     if not bars:
         raise ValueError("At least one OHLCV bar is required.")
@@ -37,6 +39,8 @@ def run_buy_and_hold(
 
     entry_price = bars[0].open * (1.0 + slippage_rate)
     quantity = initial_capital / (entry_price * (1.0 + fee_rate))
+    if config.max_entry_notional is not None:
+        quantity = min(quantity, config.max_entry_notional / entry_price)
     entry_notional = quantity * entry_price
     entry_fee = entry_notional * fee_rate
     cash = max(initial_capital - entry_notional - entry_fee, 0.0)
