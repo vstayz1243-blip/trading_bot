@@ -146,3 +146,34 @@ def test_fees_and_slippage_reduce_trade_profit(monkeypatch):
     assert trade.exit_fee > 0
     assert trade.pnl < 2_000.0
     assert result.final_capital < 12_000.0
+
+
+def test_warmup_bars_are_not_traded_or_counted(monkeypatch):
+    bars = make_bars([100.0, 100.0, 100.0, 110.0, 120.0])
+    patch_signals(monkeypatch, bars, ["BUY", "SELL", "BUY", "HOLD", "HOLD"])
+    config = BacktestConfig(initial_capital=1_000.0, fee_rate=0.0, slippage_rate=0.0)
+
+    result = BacktestEngine(backtest_config=config).run(bars, warmup_bars=3)
+
+    # BUY/SELL on warm-up bars 0-1 are ignored; the BUY of the last warm-up
+    # bar executes at the open of the first trading bar.
+    assert result.trades == ()
+    assert result.open_position.entry_time == bars[3].timestamp
+    assert result.open_position.entry_price == pytest.approx(110.0)
+    assert len(result.equity_curve) == 2
+    assert result.equity_curve[0] == pytest.approx(1_000.0)
+
+
+def test_zero_warmup_matches_default_run(monkeypatch):
+    bars = make_bars([100.0, 100.0, 110.0])
+    patch_signals(monkeypatch, bars, ["HOLD", "BUY", "SELL"])
+
+    engine = BacktestEngine(backtest_config=BacktestConfig())
+
+    assert engine.run(bars, warmup_bars=0) == engine.run(bars)
+
+
+@pytest.mark.parametrize("warmup", [-1, 3, True, 1.0])
+def test_warmup_bars_must_leave_a_trading_bar(warmup):
+    with pytest.raises(ValueError, match="warmup_bars"):
+        BacktestEngine().run(make_bars([100.0, 101.0, 102.0]), warmup_bars=warmup)

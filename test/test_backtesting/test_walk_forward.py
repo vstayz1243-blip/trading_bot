@@ -237,8 +237,12 @@ def test_each_window_selects_on_its_training_data_only():
         expected = BacktestEngine(
             window.best_config,
             BacktestConfig(initial_capital=window.starting_capital),
-        ).run(bars[bounds.test_start:bounds.test_end])
+        ).run(
+            bars[bounds.train_start:bounds.test_end],
+            warmup_bars=bounds.test_start - bounds.train_start,
+        )
         assert window.test_result == expected
+        assert len(window.test_result.equity_curve) == window.test_bars
 
 
 def test_future_bars_do_not_change_earlier_windows():
@@ -521,3 +525,21 @@ def test_walk_forward_cli_reports_too_few_bars_as_usage_error(tmp_path, capsys):
     assert exit_info.value.code == 2
     assert "not enough" in capsys.readouterr().err
     assert not (tmp_path / "out.json").exists()
+
+
+def test_slow_indicators_can_trade_from_the_first_test_bar():
+    """A slow SMA longer than the test window must still produce trades."""
+    grid = ParameterGrid(
+        sma_fast_periods=(3,),
+        sma_slow_periods=(100,),
+        rsi_periods=(5,),
+        rsi_entry_levels=(40.0,),
+        rsi_exit_levels=(60.0,),
+    )
+    config = WalkForwardConfig(train_bars=150, test_bars=50)
+
+    result = run_walk_forward(make_bars(), grid, walk_forward_config=config)
+
+    assert sum(
+        w.test_result.total_trades for w in result.windows if w.test_result
+    ) > 0
