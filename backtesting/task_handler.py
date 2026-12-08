@@ -9,6 +9,12 @@ from backtesting.models import (
     OHLCVBar,
     StrategyConfig,
 )
+from backtesting.optimization import (
+    OptimizationConfig,
+    OptimizationResult,
+    ParameterGrid,
+    run_grid_search,
+)
 
 
 def run_backtest_task(
@@ -41,3 +47,45 @@ def run_backtest_task(
     )
 
     return engine.run(list(bars))
+
+
+def _validate_bars(bars: Sequence[OHLCVBar]) -> None:
+    if not isinstance(bars, (list, tuple)) or not bars:
+        raise ValueError("bars must be a non-empty list or tuple.")
+
+    if not all(isinstance(bar, OHLCVBar) for bar in bars):
+        raise TypeError("All bars must be OHLCVBar instances.")
+
+
+def run_strategy_optimization_task(
+    *,
+    bars: Sequence[OHLCVBar],
+    parameter_grid: ParameterGrid,
+    backtest_config: BacktestConfig | None = None,
+    optimization_config: OptimizationConfig | None = None,
+) -> OptimizationResult:
+    """Execute a parameter grid search from a process-safe payload."""
+
+    _validate_bars(bars)
+
+    if not isinstance(parameter_grid, ParameterGrid):
+        raise TypeError("parameter_grid must be a ParameterGrid instance.")
+
+    if backtest_config is not None and not isinstance(
+        backtest_config, BacktestConfig
+    ):
+        raise TypeError("backtest_config must be a BacktestConfig instance.")
+
+    if optimization_config is not None and not isinstance(
+        optimization_config, OptimizationConfig
+    ):
+        raise TypeError(
+            "optimization_config must be an OptimizationConfig instance."
+        )
+
+    return run_grid_search(
+        bars,
+        parameter_grid,
+        backtest_config=backtest_config,
+        optimization_config=optimization_config,
+    )
