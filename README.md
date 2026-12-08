@@ -160,6 +160,44 @@ CLI options (`--help`). `--timeout` (default 300 seconds) bounds the backtest
 itself: it is passed to the CPU task as `timeout_seconds`, so a backtest that
 runs too long fails with `TaskTimeoutError` instead of blocking shutdown.
 
+### Strategy optimization
+
+`backtesting.optimization` runs a grid search over `StrategyConfig`
+parameters. Bars are split chronologically (`train_fraction`, default 0.7):
+every candidate is ranked on the training segment only, by Sharpe ratio or
+total return, and only the best candidate is backtested once on the later,
+unseen test segment. The test data never influences the choice, so the
+out-of-sample result is free of look-ahead bias. Candidates with fewer than
+`min_train_trades` training trades are ranked last and are never selected.
+Grids are limited to 5,000 candidates.
+
+`BacktestService` registers the process-safe
+`run_strategy_optimization_task` handler for `STRATEGY_OPTIMIZATION`, so a
+grid search runs as one CPU task with the 2 GiB heavy-task reservation:
+
+```python
+from backtesting.optimization import OptimizationConfig, ParameterGrid
+
+task = await backtests.submit_snapshot_optimization(
+    snapshot,
+    ParameterGrid(
+        sma_fast_periods=(5, 10, 20),
+        sma_slow_periods=(30, 50),
+        rsi_periods=(7, 14),
+    ),
+    optimization_config=OptimizationConfig(train_fraction=0.7),
+)
+result = await backtests.wait_for_optimization_result(task.task_id)
+result.best_config            # None if no candidate was eligible
+result.out_of_sample_result   # BacktestResult on the test segment
+```
+
+The out-of-sample backtest starts with no indicator history, so its first
+`sma_slow_period` bars cannot produce signals. Choose a test segment that is
+clearly longer than the slowest indicator window. An optimized configuration
+is a research result, not a trading signal; it does not change the live bot's
+settings.
+
 ## Requirements
 
 - Python 3.14 (the development version currently in use)

@@ -12,8 +12,16 @@ from backtesting.models import (
     OHLCVBar,
     StrategyConfig,
 )
+from backtesting.optimization import (
+    OptimizationConfig,
+    OptimizationResult,
+    ParameterGrid,
+)
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
-from backtesting.task_handler import run_backtest_task
+from backtesting.task_handler import (
+    run_backtest_task,
+    run_strategy_optimization_task,
+)
 from computing.models import Task, TaskPriority, TaskStatus, TaskType
 from computing.orchestrator import ComputingOrchestrator
 
@@ -34,6 +42,10 @@ class BacktestService:
         self._computing.register_cpu_handler(
             TaskType.BACKTEST,
             run_backtest_task,
+        )
+        self._computing.register_cpu_handler(
+            TaskType.STRATEGY_OPTIMIZATION,
+            run_strategy_optimization_task,
         )
 
     async def submit(
@@ -70,18 +82,7 @@ class BacktestService:
         if not isinstance(snapshot, HistoricalDataSnapshot):
             raise TypeError("snapshot must be a HistoricalDataSnapshot.")
 
-        task_metadata = dict(metadata or {})
-        if "historical_snapshot" in task_metadata:
-            raise ValueError("historical_snapshot is reserved task metadata.")
-
-        task_metadata["historical_snapshot"] = {
-            "ticker": snapshot.metadata.ticker,
-            "interval": snapshot.metadata.interval,
-            "source": snapshot.metadata.source,
-            "captured_at": snapshot.metadata.captured_at.isoformat(),
-            "prices_adjusted": snapshot.metadata.prices_adjusted,
-            "checksum_sha256": snapshot_checksum(snapshot),
-        }
+        task_metadata = _snapshot_task_metadata(snapshot, metadata)
 
         return await self.submit(
             bars=snapshot.bars,
@@ -89,6 +90,63 @@ class BacktestService:
             backtest_config=backtest_config,
             priority=priority,
             metadata=task_metadata,
+        )
+
+    async def submit_optimization(
+        self,
+        bars: Sequence[OHLCVBar],
+        parameter_grid: ParameterGrid,
+        backtest_config: BacktestConfig | None = None,
+        optimization_config: OptimizationConfig | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Task:
+        """Submit a parameter grid search over historical bars."""
+        if not isinstance(parameter_grid, ParameterGrid):
+            raise TypeError("parameter_grid must be a ParameterGrid instance.")
+
+        optimization_config = optimization_config or OptimizationConfig()
+        candidate_count = len(parameter_grid.candidates())
+        if candidate_count > optimization_config.max_candidates:
+            raise ValueError(
+                f"The parameter grid has {candidate_count} candidates; "
+                f"the limit is {optimization_config.max_candidates}."
+            )
+
+        payload = {
+            "bars": tuple(bars),
+            "parameter_grid": parameter_grid,
+            "backtest_config": backtest_config,
+            "optimization_config": optimization_config,
+        }
+
+        return await self._computing.submit_task(
+            TaskType.STRATEGY_OPTIMIZATION,
+            payload=payload,
+            priority=priority,
+            metadata=dict(metadata or {}),
+        )
+
+    async def submit_snapshot_optimization(
+        self,
+        snapshot: HistoricalDataSnapshot,
+        parameter_grid: ParameterGrid,
+        backtest_config: BacktestConfig | None = None,
+        optimization_config: OptimizationConfig | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Task:
+        """Submit a grid search on a verified snapshot, keeping provenance."""
+        if not isinstance(snapshot, HistoricalDataSnapshot):
+            raise TypeError("snapshot must be a HistoricalDataSnapshot.")
+
+        return await self.submit_optimization(
+            bars=snapshot.bars,
+            parameter_grid=parameter_grid,
+            backtest_config=backtest_config,
+            optimization_config=optimization_config,
+            priority=priority,
+            metadata=_snapshot_task_metadata(snapshot, metadata),
         )
 
     async def cancel(self, task_id: UUID | str) -> bool:
@@ -102,6 +160,38 @@ class BacktestService:
         timeout: float | None = None,
     ) -> BacktestResult:
         """Wait for a submitted backtest and return its typed result."""
+        return await self._wait_for(
+            task_id,
+            BacktestResult,
+            TaskType.BACKTEST,
+            poll_interval,
+            timeout,
+        )
+
+    async def wait_for_optimization_result(
+        self,
+        task_id: UUID | str,
+        poll_interval: float = 0.05,
+        timeout: float | None = None,
+    ) -> OptimizationResult:
+        """Wait for a submitted grid search and return its typed result."""
+        return await self._wait_for(
+            task_id,
+            OptimizationResult,
+            TaskType.STRATEGY_OPTIMIZATION,
+            poll_interval,
+            timeout,
+        )
+
+    async def _wait_for(
+        self,
+        task_id: UUID | str,
+        result_type: type,
+        task_type: TaskType,
+        poll_interval: float,
+        timeout: float | None,
+    ) -> Any:
+        label = task_type.value
         if (
             isinstance(poll_interval, bool)
             or not isinstance(poll_interval, (int, float))
@@ -128,27 +218,46 @@ class BacktestService:
             task = self._computing.get_task(task_id)
 
             if task.status is TaskStatus.COMPLETED:
-                if not isinstance(task.result, BacktestResult):
+                if not isinstance(task.result, result_type):
                     raise BacktestTaskError(
-                        "BACKTEST completed without a BacktestResult."
+                        f"{label} completed without a {result_type.__name__}."
                     )
                 return task.result
 
             if task.status is TaskStatus.FAILED:
                 raise BacktestTaskError(
-                    f"BACKTEST failed: {task.error or 'unknown error'}"
+                    f"{label} failed: {task.error or 'unknown error'}"
                 )
 
             if task.status is TaskStatus.CANCELLED:
-                raise BacktestTaskError("BACKTEST was cancelled.")
+                raise BacktestTaskError(f"{label} was cancelled.")
 
             if deadline is not None:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     raise BacktestTimeoutError(
-                        f"Waiting for BACKTEST {task_id} timed out. "
+                        f"Waiting for {label} {task_id} timed out. "
                         "The task was not cancelled."
                     )
                 await asyncio.sleep(min(poll_interval, remaining))
             else:
                 await asyncio.sleep(poll_interval)
+
+
+def _snapshot_task_metadata(
+    snapshot: HistoricalDataSnapshot,
+    metadata: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    task_metadata = dict(metadata or {})
+    if "historical_snapshot" in task_metadata:
+        raise ValueError("historical_snapshot is reserved task metadata.")
+
+    task_metadata["historical_snapshot"] = {
+        "ticker": snapshot.metadata.ticker,
+        "interval": snapshot.metadata.interval,
+        "source": snapshot.metadata.source,
+        "captured_at": snapshot.metadata.captured_at.isoformat(),
+        "prices_adjusted": snapshot.metadata.prices_adjusted,
+        "checksum_sha256": snapshot_checksum(snapshot),
+    }
+    return task_metadata
