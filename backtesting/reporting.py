@@ -10,15 +10,18 @@ from typing import Any
 
 from backtesting.models import BacktestConfig, BacktestResult, StrategyConfig
 from backtesting.optimization import (
+    BacktestSummary,
     OptimizationConfig,
     OptimizationResult,
     ParameterGrid,
 )
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
+from backtesting.walk_forward import WalkForwardConfig, WalkForwardResult
 
 
 REPORT_SCHEMA_VERSION = 1
 OPTIMIZATION_REPORT_TYPE = "strategy_optimization"
+WALK_FORWARD_REPORT_TYPE = "walk_forward_optimization"
 
 
 class BacktestReportError(ValueError):
@@ -99,13 +102,7 @@ def save_optimization_report(
         "report_type": OPTIMIZATION_REPORT_TYPE,
         "generated_at": generated_at.isoformat(),
         "snapshot": _snapshot_to_dict(snapshot),
-        "parameter_grid": {
-            "sma_fast_periods": list(parameter_grid.sma_fast_periods),
-            "sma_slow_periods": list(parameter_grid.sma_slow_periods),
-            "rsi_periods": list(parameter_grid.rsi_periods),
-            "rsi_entry_levels": list(parameter_grid.rsi_entry_levels),
-            "rsi_exit_levels": list(parameter_grid.rsi_exit_levels),
-        },
+        "parameter_grid": _parameter_grid_to_dict(parameter_grid),
         "optimization_config": {
             "objective": optimization_config.objective.value,
             "train_fraction": optimization_config.train_fraction,
@@ -127,13 +124,7 @@ def save_optimization_report(
                 ),
                 "score": candidate.score,
                 "eligible": candidate.eligible,
-                "train_summary": {
-                    "total_return_pct": candidate.train_summary.total_return_pct,
-                    "max_drawdown_pct": candidate.train_summary.max_drawdown_pct,
-                    "sharpe_ratio": candidate.train_summary.sharpe_ratio,
-                    "win_rate_pct": candidate.train_summary.win_rate_pct,
-                    "total_trades": candidate.train_summary.total_trades,
-                },
+                "train_summary": _summary_to_dict(candidate.train_summary),
             }
             for rank, candidate in enumerate(result.candidates, start=1)
         ],
@@ -153,6 +144,114 @@ def save_optimization_report(
         "checksum_sha256": _checksum(payload),
     }
     return _write_text(path, _canonical_json(document) + "\n")
+
+
+def save_walk_forward_report(
+    path: str | Path,
+    *,
+    snapshot: HistoricalDataSnapshot,
+    result: WalkForwardResult,
+    parameter_grid: ParameterGrid,
+    walk_forward_config: WalkForwardConfig,
+    backtest_config: BacktestConfig,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a walk-forward run, its windows and the buy-and-hold benchmark."""
+    if not isinstance(snapshot, HistoricalDataSnapshot):
+        raise TypeError("snapshot must be a HistoricalDataSnapshot.")
+    if not isinstance(result, WalkForwardResult):
+        raise TypeError("result must be a WalkForwardResult.")
+    if not isinstance(parameter_grid, ParameterGrid):
+        raise TypeError("parameter_grid must be a ParameterGrid.")
+    if not isinstance(walk_forward_config, WalkForwardConfig):
+        raise TypeError("walk_forward_config must be a WalkForwardConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    stability = result.stability
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": WALK_FORWARD_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "snapshot": _snapshot_to_dict(snapshot),
+        "parameter_grid": _parameter_grid_to_dict(parameter_grid),
+        "walk_forward_config": {
+            "train_bars": walk_forward_config.train_bars,
+            "test_bars": walk_forward_config.test_bars,
+            "anchored": walk_forward_config.anchored,
+            "objective": walk_forward_config.objective.value,
+            "min_train_trades": walk_forward_config.min_train_trades,
+            "max_candidates": walk_forward_config.max_candidates,
+            "max_windows": walk_forward_config.max_windows,
+        },
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "windows": [
+            {
+                "index": window.index,
+                "train_start": window.train_start.isoformat(),
+                "train_end": window.train_end.isoformat(),
+                "test_start": window.test_start.isoformat(),
+                "test_end": window.test_end.isoformat(),
+                "train_bars": window.train_bars,
+                "test_bars": window.test_bars,
+                "starting_capital": window.starting_capital,
+                "ending_capital": window.ending_capital,
+                "best_config": (
+                    None
+                    if window.best_config is None
+                    else _strategy_config_to_dict(window.best_config)
+                ),
+                "train_summary": (
+                    None
+                    if window.best_candidate is None
+                    else _summary_to_dict(window.best_candidate.train_summary)
+                ),
+                "test_summary": (
+                    None
+                    if window.test_result is None
+                    else _summary_to_dict(
+                        BacktestSummary.from_result(window.test_result)
+                    )
+                ),
+            }
+            for window in result.windows
+        ],
+        "out_of_sample": _summary_to_dict(result.summary),
+        "benchmark_buy_and_hold": _summary_to_dict(result.benchmark),
+        "excess_return_pct": result.excess_return_pct,
+        "parameter_stability": {
+            "windows": stability.windows,
+            "windows_with_selection": stability.windows_with_selection,
+            "distinct_configs": stability.distinct_configs,
+            "most_common_config": (
+                None
+                if stability.most_common_config is None
+                else _strategy_config_to_dict(stability.most_common_config)
+            ),
+            "most_common_count": stability.most_common_count,
+        },
+        "equity_curve": list(result.equity_curve),
+        "benchmark_equity_curve": list(result.benchmark_equity_curve),
+    }
+    document = {
+        **payload,
+        "checksum_sha256": _checksum(payload),
+    }
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_walk_forward_report(path: str | Path) -> dict[str, Any]:
+    """Load a walk-forward report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Walk-forward report")
+    if payload.get("report_type") != WALK_FORWARD_REPORT_TYPE:
+        raise BacktestReportError(
+            "Walk-forward report has an unexpected report type."
+        )
+    return payload
 
 
 def load_optimization_report(path: str | Path) -> dict[str, Any]:
@@ -200,6 +299,26 @@ def _snapshot_to_dict(snapshot: HistoricalDataSnapshot) -> dict[str, Any]:
         "captured_at": snapshot.metadata.captured_at.isoformat(),
         "prices_adjusted": snapshot.metadata.prices_adjusted,
         "checksum_sha256": snapshot_checksum(snapshot),
+    }
+
+
+def _parameter_grid_to_dict(parameter_grid: ParameterGrid) -> dict[str, Any]:
+    return {
+        "sma_fast_periods": list(parameter_grid.sma_fast_periods),
+        "sma_slow_periods": list(parameter_grid.sma_slow_periods),
+        "rsi_periods": list(parameter_grid.rsi_periods),
+        "rsi_entry_levels": list(parameter_grid.rsi_entry_levels),
+        "rsi_exit_levels": list(parameter_grid.rsi_exit_levels),
+    }
+
+
+def _summary_to_dict(summary: BacktestSummary) -> dict[str, Any]:
+    return {
+        "total_return_pct": summary.total_return_pct,
+        "max_drawdown_pct": summary.max_drawdown_pct,
+        "sharpe_ratio": summary.sharpe_ratio,
+        "win_rate_pct": summary.win_rate_pct,
+        "total_trades": summary.total_trades,
     }
 
 

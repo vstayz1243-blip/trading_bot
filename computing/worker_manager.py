@@ -14,6 +14,7 @@ class WorkerManager:
     CPU_TASK_TYPES = {
         TaskType.BACKTEST,
         TaskType.STRATEGY_OPTIMIZATION,
+        TaskType.WALK_FORWARD_OPTIMIZATION,
         TaskType.TECHNICAL_ANALYSIS,
         TaskType.PORTFOLIO_ANALYSIS,
     }

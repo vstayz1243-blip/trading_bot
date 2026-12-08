@@ -16,11 +16,18 @@ from backtesting.optimization import (
     OptimizationConfig,
     OptimizationResult,
     ParameterGrid,
+    validate_candidate_count,
 )
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
 from backtesting.task_handler import (
     run_backtest_task,
     run_strategy_optimization_task,
+    run_walk_forward_task,
+)
+from backtesting.walk_forward import (
+    WalkForwardConfig,
+    WalkForwardResult,
+    build_windows,
 )
 from computing.models import Task, TaskPriority, TaskStatus, TaskType
 from computing.orchestrator import ComputingOrchestrator
@@ -46,6 +53,10 @@ class BacktestService:
         self._computing.register_cpu_handler(
             TaskType.STRATEGY_OPTIMIZATION,
             run_strategy_optimization_task,
+        )
+        self._computing.register_cpu_handler(
+            TaskType.WALK_FORWARD_OPTIMIZATION,
+            run_walk_forward_task,
         )
 
     async def submit(
@@ -102,16 +113,11 @@ class BacktestService:
         metadata: Mapping[str, Any] | None = None,
     ) -> Task:
         """Submit a parameter grid search over historical bars."""
-        if not isinstance(parameter_grid, ParameterGrid):
-            raise TypeError("parameter_grid must be a ParameterGrid instance.")
-
         optimization_config = optimization_config or OptimizationConfig()
-        candidate_count = len(parameter_grid.candidates())
-        if candidate_count > optimization_config.max_candidates:
-            raise ValueError(
-                f"The parameter grid has {candidate_count} candidates; "
-                f"the limit is {optimization_config.max_candidates}."
-            )
+        validate_candidate_count(
+            parameter_grid,
+            optimization_config.max_candidates,
+        )
 
         payload = {
             "bars": tuple(bars),
@@ -149,6 +155,60 @@ class BacktestService:
             metadata=_snapshot_task_metadata(snapshot, metadata),
         )
 
+    async def submit_walk_forward(
+        self,
+        bars: Sequence[OHLCVBar],
+        parameter_grid: ParameterGrid,
+        backtest_config: BacktestConfig | None = None,
+        walk_forward_config: WalkForwardConfig | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Task:
+        """Submit a walk-forward optimization over historical bars."""
+        bars = tuple(bars)
+        walk_forward_config = walk_forward_config or WalkForwardConfig()
+        validate_candidate_count(
+            parameter_grid,
+            walk_forward_config.max_candidates,
+        )
+        build_windows(len(bars), walk_forward_config)
+
+        payload = {
+            "bars": bars,
+            "parameter_grid": parameter_grid,
+            "backtest_config": backtest_config,
+            "walk_forward_config": walk_forward_config,
+        }
+
+        return await self._computing.submit_task(
+            TaskType.WALK_FORWARD_OPTIMIZATION,
+            payload=payload,
+            priority=priority,
+            metadata=dict(metadata or {}),
+        )
+
+    async def submit_snapshot_walk_forward(
+        self,
+        snapshot: HistoricalDataSnapshot,
+        parameter_grid: ParameterGrid,
+        backtest_config: BacktestConfig | None = None,
+        walk_forward_config: WalkForwardConfig | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Task:
+        """Submit a walk-forward run on a verified snapshot."""
+        if not isinstance(snapshot, HistoricalDataSnapshot):
+            raise TypeError("snapshot must be a HistoricalDataSnapshot.")
+
+        return await self.submit_walk_forward(
+            bars=snapshot.bars,
+            parameter_grid=parameter_grid,
+            backtest_config=backtest_config,
+            walk_forward_config=walk_forward_config,
+            priority=priority,
+            metadata=_snapshot_task_metadata(snapshot, metadata),
+        )
+
     async def cancel(self, task_id: UUID | str) -> bool:
         """Cancel a queued or running backtest through the scheduler."""
         return await self._computing.cancel_task(task_id)
@@ -179,6 +239,21 @@ class BacktestService:
             task_id,
             OptimizationResult,
             TaskType.STRATEGY_OPTIMIZATION,
+            poll_interval,
+            timeout,
+        )
+
+    async def wait_for_walk_forward_result(
+        self,
+        task_id: UUID | str,
+        poll_interval: float = 0.05,
+        timeout: float | None = None,
+    ) -> WalkForwardResult:
+        """Wait for a submitted walk-forward run and return its result."""
+        return await self._wait_for(
+            task_id,
+            WalkForwardResult,
+            TaskType.WALK_FORWARD_OPTIMIZATION,
             poll_interval,
             timeout,
         )
