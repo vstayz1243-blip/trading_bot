@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum, IntEnum
@@ -70,6 +71,14 @@ class Task:
             or estimate < 1
         ):
             raise ValueError("estimated_memory_mb must be a positive integer.")
+        timeout = self.metadata.get("timeout_seconds")
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number.")
 
     def to_dict(self) -> dict[str, Any]:
         return {

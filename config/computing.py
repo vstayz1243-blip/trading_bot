@@ -18,6 +18,7 @@ class ComputingSettings:
     resource_check_interval: float = 0.5
     ollama_timeout: float = 300.0
     llm_retries: int = 1
+    cpu_task_timeout: float | None = None
 
     def __post_init__(self) -> None:
         integer_fields = (
@@ -64,6 +65,13 @@ class ComputingSettings:
             or self.llm_retries < 0
         ):
             raise ValueError("llm_retries must be a non-negative integer.")
+        if self.cpu_task_timeout is not None and (
+            isinstance(self.cpu_task_timeout, bool)
+            or not isinstance(self.cpu_task_timeout, (int, float))
+            or not math.isfinite(self.cpu_task_timeout)
+            or self.cpu_task_timeout <= 0
+        ):
+            raise ValueError("cpu_task_timeout must be positive and finite or None.")
 
     @classmethod
     def from_env(cls) -> "ComputingSettings":
@@ -90,6 +98,11 @@ class ComputingSettings:
             ),
             ollama_timeout=float(os.getenv("OLLAMA_TIMEOUT", "300")),
             llm_retries=int(os.getenv("OLLAMA_RETRIES", "1")),
+            cpu_task_timeout=(
+                float(os.environ["CPU_TASK_TIMEOUT"])
+                if os.getenv("CPU_TASK_TIMEOUT", "").strip()
+                else None
+            ),
         )
 
 

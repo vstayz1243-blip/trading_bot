@@ -1,3 +1,4 @@
+import pickle
 from collections.abc import Callable
 from typing import Any
 
@@ -35,6 +36,13 @@ class WorkerManager:
             raise ValueError(f"{task_type.value} is not a CPU task type.")
         if not callable(handler):
             raise TypeError("handler must be callable.")
+        try:
+            pickle.dumps(handler)
+        except Exception as exc:
+            raise TypeError(
+                "CPU handlers must be pickleable module-level callables; "
+                f"{handler!r} cannot be sent to a worker process."
+            ) from exc
         self._cpu_handlers[task_type] = handler
 
     def worker_type(self, task_type: TaskType) -> str:
@@ -53,7 +61,11 @@ class WorkerManager:
             raise TaskExecutionError(
                 f"No CPU handler registered for {task.task_type.value}."
             )
-        return await self.cpu_worker.run(handler, task.payload)
+        return await self.cpu_worker.run(
+            handler,
+            task.payload,
+            timeout=task.metadata.get("timeout_seconds"),
+        )
 
     async def shutdown(self) -> None:
         # The Ollama client lifecycle belongs to the component that injected it.

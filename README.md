@@ -36,11 +36,16 @@ The computing core is an optional subsystem. The trading engine does not start i
 
 - CPU-bound tasks use `ProcessPoolExecutor`; handlers must be module-level, pickleable callables.
 - `AI_ANALYSIS` tasks use an injected asynchronous Ollama client. The core does not create or close that client; its owner controls its lifecycle.
-- `BACKTEST` tasks are registered automatically with the module-level,
-  process-safe `backtesting.task_handler.run_backtest_task` handler. Other
-  CPU task handlers are registered explicitly with `register_cpu_handler`.
+- The orchestrator registers no handlers on its own. Constructing a
+  `BacktestService` registers the module-level, process-safe
+  `backtesting.task_handler.run_backtest_task` handler for `BACKTEST`. Other
+  CPU task handlers are registered explicitly with `register_cpu_handler`,
+  which rejects handlers that cannot be pickled (for example lambdas or
+  nested functions) with `TypeError`.
 - Workers receive task payloads only. They do not receive a Trading 212 client or an order executor.
-- Running process-pool work cannot be forcibly stopped safely. Cancellation is immediate for queued tasks and best-effort for running tasks.
+- Running process-pool work cannot be forcibly stopped safely. Cancellation is immediate for queued tasks and best-effort for running tasks: a cancelled running task keeps its slot until its process finishes (or its timeout expires).
+- If a worker process dies (crash, out-of-memory kill, `os._exit`), the affected tasks fail with `WorkerCrashedError` and the process pool is rebuilt, so later tasks run normally.
+- CPU tasks can have an execution timeout: task metadata `timeout_seconds` (positive, finite) or the global `CPU_TASK_TIMEOUT` setting; there is no timeout by default. A task that exceeds it fails with `TaskTimeoutError`. Because a running callable cannot be interrupted inside its process, the worker processes of the current pool are terminated and the pool is rebuilt; any other CPU task running at that moment fails with `WorkerCrashedError` and must be resubmitted.
 
 Default resource limits can be overridden through environment variables:
 
@@ -50,7 +55,11 @@ Default resource limits can be overridden through environment variables:
 | `MAX_LLM_PARALLEL` | `2` |
 | `MAX_TOTAL_TASKS` | `4` |
 | `MAX_MEMORY_USAGE_PERCENT` | `80` |
-| `MAX_CPU_USAGE_PERCENT` | `95` |\n| `DEFAULT_CPU_TASK_MEMORY_MB` | `256` |\n| `HEAVY_CPU_TASK_MEMORY_MB` | `2048` |\n| `LLM_TASK_MEMORY_MB` | `512` |
+| `MAX_CPU_USAGE_PERCENT` | `95` |
+| `DEFAULT_CPU_TASK_MEMORY_MB` | `256` |
+| `HEAVY_CPU_TASK_MEMORY_MB` | `2048` |
+| `LLM_TASK_MEMORY_MB` | `512` |
+| `CPU_TASK_TIMEOUT` | unset (no limit) |
 | `OLLAMA_TIMEOUT` | `300` |
 | `OLLAMA_RETRIES` | `1` |
 

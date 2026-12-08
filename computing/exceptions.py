@@ -16,3 +16,11 @@ class ResourceLimitError(ComputingError):
 
 class ComputingShutdownError(ComputingError):
     """Raised when new work is submitted after shutdown has started."""
+
+
+class WorkerCrashedError(TaskExecutionError):
+    """Raised when a CPU worker process died while executing a task."""
+
+
+class TaskTimeoutError(TaskExecutionError):
+    """Raised when a CPU task exceeds its configured execution timeout."""

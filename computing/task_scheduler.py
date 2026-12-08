@@ -51,6 +51,21 @@ class TaskScheduler:
                 self._dispatch_loop(),
                 name="computing-task-scheduler",
             )
+            self._dispatcher.add_done_callback(self._log_dispatcher_exit)
+
+    @staticmethod
+    def _log_dispatcher_exit(dispatcher: asyncio.Task[None]) -> None:
+        # The next submit() restarts a finished dispatcher; an unexpected
+        # exit must still be visible instead of failing silently.
+        if dispatcher.cancelled():
+            return
+        exc = dispatcher.exception()
+        if exc is not None:
+            logger.error(
+                "Task dispatcher stopped unexpectedly; it restarts on the "
+                "next submission.",
+                exc_info=exc,
+            )
 
     async def submit(
         self,
@@ -89,21 +104,23 @@ class TaskScheduler:
             if task is None or task.status is TaskStatus.CANCELLED:
                 continue
 
-            active_tasks = [self._tasks[item] for item in self._active]
-            active_cpu = sum(
-                active_task.task_type in self.worker_manager.CPU_TASK_TYPES
-                for active_task in active_tasks
-            )
-            active_llm = len(active_tasks) - active_cpu
-            active_reserved_memory_mb = sum(
-                self.resource_manager.estimate_task_memory_mb(
-                    active_task.task_type,
-                    active_task.metadata,
-                )
-                for active_task in active_tasks
-            )
-
+            # Any failure in admission bookkeeping (memory estimates, host
+            # resource reads) keeps the task queued for the next round; it
+            # must never terminate the dispatcher.
             try:
+                active_tasks = [self._tasks[item] for item in self._active]
+                active_cpu = sum(
+                    active_task.task_type in self.worker_manager.CPU_TASK_TYPES
+                    for active_task in active_tasks
+                )
+                active_llm = len(active_tasks) - active_cpu
+                active_reserved_memory_mb = sum(
+                    self.resource_manager.estimate_task_memory_mb(
+                        active_task.task_type,
+                        active_task.metadata,
+                    )
+                    for active_task in active_tasks
+                )
                 can_start = await asyncio.to_thread(
                     self.resource_manager.can_start,
                     task.task_type,
