@@ -32,12 +32,14 @@ class ResourceManager:
     CPU_TASK_TYPES = {
         TaskType.BACKTEST,
         TaskType.STRATEGY_OPTIMIZATION,
+        TaskType.WALK_FORWARD_OPTIMIZATION,
         TaskType.TECHNICAL_ANALYSIS,
         TaskType.PORTFOLIO_ANALYSIS,
     }
     HEAVY_TASK_TYPES = {
         TaskType.BACKTEST,
         TaskType.STRATEGY_OPTIMIZATION,
+        TaskType.WALK_FORWARD_OPTIMIZATION,
     }
 
     def __init__(self, settings: ComputingSettings = COMPUTING_SETTINGS):

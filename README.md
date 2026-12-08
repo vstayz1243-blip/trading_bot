@@ -37,8 +37,9 @@ The computing core is an optional subsystem. The trading engine does not start i
 - CPU-bound tasks use `ProcessPoolExecutor`; handlers must be module-level, pickleable callables.
 - `AI_ANALYSIS` tasks use an injected asynchronous Ollama client. The core does not create or close that client; its owner controls its lifecycle.
 - The orchestrator registers no handlers on its own. Constructing a
-  `BacktestService` registers the module-level, process-safe
-  `backtesting.task_handler.run_backtest_task` handler for `BACKTEST`. Other
+  `BacktestService` registers the module-level, process-safe handlers in
+  `backtesting.task_handler` for `BACKTEST`, `STRATEGY_OPTIMIZATION` and
+  `WALK_FORWARD_OPTIMIZATION` (all reserve the 2 GiB heavy-task budget). Other
   CPU task handlers are registered explicitly with `register_cpu_handler`,
   which rejects handlers that cannot be pickled (for example lambdas or
   nested functions) with `TypeError`.
@@ -213,6 +214,42 @@ The out-of-sample backtest starts with no indicator history, so its first
 clearly longer than the slowest indicator window. An optimized configuration
 is a research result, not a trading signal; it does not change the live bot's
 settings.
+
+### Walk-forward optimization
+
+A single train/test split depends heavily on one test period.
+`backtesting.walk_forward` repeats the optimization over consecutive
+windows: the grid is ranked on `train_bars` bars, the best candidate is
+backtested on the following `test_bars` bars, and the window advances by
+`test_bars`. Test windows never overlap and always follow their training
+data. With `anchored`, the training window grows from the first bar instead
+of rolling.
+
+The test windows are chained into one out-of-sample equity curve; each
+window starts with the previous window's ending capital. A position still
+open at a window's end is valued at its liquidation value (close minus
+slippage and exit fee) and carried forward as cash. Windows without an
+eligible candidate stay in cash. The result also reports:
+
+- a **buy-and-hold benchmark** over the same out-of-sample range, with the
+  same fees and slippage (`excess_return_pct` is the difference in points);
+  it buys at the first test bar's open, one bar earlier than the strategy
+  can act;
+- **parameter stability**: how many windows chose a configuration, how many
+  distinct configurations were chosen and how often the most common one was.
+
+```bash
+.venv/bin/python -m backtesting.cli walk-forward \
+  --snapshot data/backtests/aapl-1d.json \
+  --report reports/aapl-1d-walk-forward.json \
+  --sma-fast-periods 5,10,20 --sma-slow-periods 30,50 --rsi-periods 7,14 \
+  --train-bars 252 --test-bars 63
+```
+
+The verified report (`load_walk_forward_report`) contains every window with
+its dates, chosen configuration, training and test metrics, plus both
+equity curves. In Python, use `BacktestService.submit_snapshot_walk_forward`
+and `wait_for_walk_forward_result`. `--timeout` defaults to 1,800 seconds.
 
 ## Requirements
 

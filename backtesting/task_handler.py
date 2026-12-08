@@ -15,6 +15,11 @@ from backtesting.optimization import (
     ParameterGrid,
     run_grid_search,
 )
+from backtesting.walk_forward import (
+    WalkForwardConfig,
+    WalkForwardResult,
+    run_walk_forward,
+)
 
 
 def run_backtest_task(
@@ -88,4 +93,38 @@ def run_strategy_optimization_task(
         parameter_grid,
         backtest_config=backtest_config,
         optimization_config=optimization_config,
+    )
+
+
+def run_walk_forward_task(
+    *,
+    bars: Sequence[OHLCVBar],
+    parameter_grid: ParameterGrid,
+    backtest_config: BacktestConfig | None = None,
+    walk_forward_config: WalkForwardConfig | None = None,
+) -> WalkForwardResult:
+    """Execute a walk-forward optimization from a process-safe payload."""
+
+    _validate_bars(bars)
+
+    if not isinstance(parameter_grid, ParameterGrid):
+        raise TypeError("parameter_grid must be a ParameterGrid instance.")
+
+    if backtest_config is not None and not isinstance(
+        backtest_config, BacktestConfig
+    ):
+        raise TypeError("backtest_config must be a BacktestConfig instance.")
+
+    if walk_forward_config is not None and not isinstance(
+        walk_forward_config, WalkForwardConfig
+    ):
+        raise TypeError(
+            "walk_forward_config must be a WalkForwardConfig instance."
+        )
+
+    return run_walk_forward(
+        bars,
+        parameter_grid,
+        backtest_config=backtest_config,
+        walk_forward_config=walk_forward_config,
     )

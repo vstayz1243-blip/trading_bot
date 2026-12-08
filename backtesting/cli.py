@@ -14,7 +14,11 @@ from backtesting.optimization import (
     OptimizationObjective,
     ParameterGrid,
 )
-from backtesting.reporting import save_backtest_report, save_optimization_report
+from backtesting.reporting import (
+    save_backtest_report,
+    save_optimization_report,
+    save_walk_forward_report,
+)
 from backtesting.service import BacktestService
 from backtesting.snapshots import (
     HistoricalDataMetadata,
@@ -24,6 +28,7 @@ from backtesting.snapshots import (
     save_csv_snapshot,
     save_json_snapshot,
 )
+from backtesting.walk_forward import WalkForwardConfig
 from computing.orchestrator import ComputingOrchestrator
 
 
@@ -33,6 +38,7 @@ RESULT_WAIT_GRACE_SECONDS = 5.0
 CAPTURE_COMMAND = "capture"
 CAPTURE_SOURCE = "yahoo_finance"
 OPTIMIZE_COMMAND = "optimize"
+WALK_FORWARD_COMMAND = "walk-forward"
 
 
 class HistoricalDataProvider(Protocol):
@@ -167,21 +173,13 @@ def _validate_timeout(timeout: object) -> None:
         raise ValueError("timeout must be positive and finite.")
 
 
-def build_optimize_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="python -m backtesting.cli optimize",
-        description=(
-            "Grid-search strategy parameters on a verified local snapshot, "
-            "rank them on the training segment and test the best one on the "
-            "later, unseen test segment."
-        ),
-    )
+def _add_grid_arguments(parser: argparse.ArgumentParser, report: str) -> None:
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument(
         "--report",
         required=True,
         type=Path,
-        help="Output path for the verified JSON optimization report.",
+        help=f"Output path for the verified JSON {report} report.",
     )
     parser.add_argument("--initial-capital", type=float, default=10_000.0)
     parser.add_argument("--fee-rate", type=float, default=0.001)
@@ -196,8 +194,38 @@ def build_optimize_parser() -> argparse.ArgumentParser:
         choices=[objective.value for objective in OptimizationObjective],
         default=OptimizationObjective.SHARPE_RATIO.value,
     )
-    parser.add_argument("--train-fraction", type=float, default=0.7)
     parser.add_argument("--min-train-trades", type=int, default=1)
+
+
+def _parameter_grid(args: argparse.Namespace) -> ParameterGrid:
+    return ParameterGrid(
+        sma_fast_periods=tuple(args.sma_fast_periods),
+        sma_slow_periods=tuple(args.sma_slow_periods),
+        rsi_periods=tuple(args.rsi_periods),
+        rsi_entry_levels=tuple(args.rsi_entry_levels),
+        rsi_exit_levels=tuple(args.rsi_exit_levels),
+    )
+
+
+def _backtest_config(args: argparse.Namespace) -> BacktestConfig:
+    return BacktestConfig(
+        initial_capital=args.initial_capital,
+        fee_rate=args.fee_rate,
+        slippage_rate=args.slippage_rate,
+    )
+
+
+def build_optimize_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli optimize",
+        description=(
+            "Grid-search strategy parameters on a verified local snapshot, "
+            "rank them on the training segment and test the best one on the "
+            "later, unseen test segment."
+        ),
+    )
+    _add_grid_arguments(parser, "optimization")
+    parser.add_argument("--train-fraction", type=float, default=0.7)
     parser.add_argument(
         "--timeout",
         type=float,
@@ -216,23 +244,13 @@ async def run_optimization(
 ) -> Path:
     """Run a grid search on a verified snapshot and save a verified report."""
     snapshot = load_snapshot(args.snapshot)
-    parameter_grid = ParameterGrid(
-        sma_fast_periods=tuple(args.sma_fast_periods),
-        sma_slow_periods=tuple(args.sma_slow_periods),
-        rsi_periods=tuple(args.rsi_periods),
-        rsi_entry_levels=tuple(args.rsi_entry_levels),
-        rsi_exit_levels=tuple(args.rsi_exit_levels),
-    )
+    parameter_grid = _parameter_grid(args)
     optimization_config = OptimizationConfig(
         objective=OptimizationObjective(args.objective),
         train_fraction=args.train_fraction,
         min_train_trades=args.min_train_trades,
     )
-    backtest_config = BacktestConfig(
-        initial_capital=args.initial_capital,
-        fee_rate=args.fee_rate,
-        slippage_rate=args.slippage_rate,
-    )
+    backtest_config = _backtest_config(args)
     _validate_timeout(args.timeout)
 
     orchestrator = orchestrator_factory()
@@ -259,6 +277,93 @@ async def run_optimization(
             result=result,
             parameter_grid=parameter_grid,
             optimization_config=optimization_config,
+            backtest_config=backtest_config,
+        )
+    finally:
+        await orchestrator.shutdown()
+
+
+def build_walk_forward_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli walk-forward",
+        description=(
+            "Walk-forward optimization on a verified local snapshot: rank the "
+            "grid on each training window, test the best candidate on the "
+            "following window and compare the chained out-of-sample result "
+            "with buy-and-hold."
+        ),
+    )
+    _add_grid_arguments(parser, "walk-forward")
+    parser.add_argument(
+        "--train-bars",
+        type=int,
+        default=252,
+        help="Bars per training window.",
+    )
+    parser.add_argument(
+        "--test-bars",
+        type=int,
+        default=63,
+        help="Bars per test window; windows advance by this amount.",
+    )
+    parser.add_argument(
+        "--anchored",
+        action="store_true",
+        help="Grow the training window from the first bar instead of rolling it.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=1_800.0,
+        help=(
+            "Maximum seconds the walk-forward run may take. The CPU task is "
+            "failed and its worker processes are terminated when exceeded."
+        ),
+    )
+    return parser
+
+
+async def run_walk_forward_cli(
+    args: argparse.Namespace,
+    orchestrator_factory: Callable[[], ComputingOrchestrator] = ComputingOrchestrator,
+) -> Path:
+    """Run a walk-forward optimization and save a verified report."""
+    snapshot = load_snapshot(args.snapshot)
+    parameter_grid = _parameter_grid(args)
+    walk_forward_config = WalkForwardConfig(
+        train_bars=args.train_bars,
+        test_bars=args.test_bars,
+        anchored=args.anchored,
+        objective=OptimizationObjective(args.objective),
+        min_train_trades=args.min_train_trades,
+    )
+    backtest_config = _backtest_config(args)
+    _validate_timeout(args.timeout)
+
+    orchestrator = orchestrator_factory()
+    service = BacktestService(orchestrator)
+
+    try:
+        task = await service.submit_snapshot_walk_forward(
+            snapshot,
+            parameter_grid,
+            backtest_config=backtest_config,
+            walk_forward_config=walk_forward_config,
+            metadata={
+                "requested_by": "backtesting-cli",
+                "timeout_seconds": args.timeout,
+            },
+        )
+        result = await service.wait_for_walk_forward_result(
+            task.task_id,
+            timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+        )
+        return save_walk_forward_report(
+            args.report,
+            snapshot=snapshot,
+            result=result,
+            parameter_grid=parameter_grid,
+            walk_forward_config=walk_forward_config,
             backtest_config=backtest_config,
         )
     finally:
@@ -364,6 +469,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
             optimize_parser.error(str(exc))
         print(f"Optimization completed. Verified report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == WALK_FORWARD_COMMAND:
+        walk_forward_parser = build_walk_forward_parser()
+        walk_forward_args = walk_forward_parser.parse_args(arguments[1:])
+        try:
+            report_path = asyncio.run(run_walk_forward_cli(walk_forward_args))
+        except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
+            walk_forward_parser.error(str(exc))
+        print(f"Walk-forward completed. Verified report: {report_path}")
         return 0
 
     parser = build_parser()

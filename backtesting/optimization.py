@@ -206,29 +206,36 @@ def _ranking_key(candidate: CandidateScore) -> tuple[bool, float]:
     return (not candidate.eligible, -candidate.score)
 
 
-def run_grid_search(
-    bars: Sequence[OHLCVBar],
+def validate_candidate_count(
     parameter_grid: ParameterGrid,
-    backtest_config: BacktestConfig | None = None,
-    optimization_config: OptimizationConfig | None = None,
-) -> OptimizationResult:
-    """Rank grid candidates on the training segment and test the best one."""
+    max_candidates: int,
+) -> tuple[StrategyConfig, ...]:
+    """Return the grid's candidates, rejecting grids above the limit."""
     if not isinstance(parameter_grid, ParameterGrid):
         raise TypeError("parameter_grid must be a ParameterGrid instance.")
 
-    optimization_config = optimization_config or OptimizationConfig()
-    backtest_config = backtest_config or BacktestConfig()
-    objective = optimization_config.objective
-
     candidates = parameter_grid.candidates()
-    if len(candidates) > optimization_config.max_candidates:
+    if len(candidates) > max_candidates:
         raise ValueError(
             f"The parameter grid has {len(candidates)} candidates; "
-            f"the limit is {optimization_config.max_candidates}."
+            f"the limit is {max_candidates}."
         )
+    return candidates
 
-    train_bars, test_bars = split_bars(bars, optimization_config.train_fraction)
 
+def rank_candidates(
+    train_bars: Sequence[OHLCVBar],
+    candidates: Sequence[StrategyConfig],
+    *,
+    backtest_config: BacktestConfig,
+    objective: OptimizationObjective,
+    min_train_trades: int,
+) -> tuple[CandidateScore, ...]:
+    """Backtest every candidate on training bars and rank them by objective.
+
+    Only ``train_bars`` are used, so callers control which data can
+    influence the ranking.
+    """
     scores: list[CandidateScore] = []
     for strategy_config in candidates:
         engine = BacktestEngine(
@@ -243,13 +250,38 @@ def run_grid_search(
                 train_summary=summary,
                 score=score,
                 eligible=(
-                    summary.total_trades >= optimization_config.min_train_trades
+                    summary.total_trades >= min_train_trades
                     and math.isfinite(score)
                 ),
             )
         )
 
-    ranked = tuple(sorted(scores, key=_ranking_key))
+    return tuple(sorted(scores, key=_ranking_key))
+
+
+def run_grid_search(
+    bars: Sequence[OHLCVBar],
+    parameter_grid: ParameterGrid,
+    backtest_config: BacktestConfig | None = None,
+    optimization_config: OptimizationConfig | None = None,
+) -> OptimizationResult:
+    """Rank grid candidates on the training segment and test the best one."""
+    optimization_config = optimization_config or OptimizationConfig()
+    backtest_config = backtest_config or BacktestConfig()
+    objective = optimization_config.objective
+    candidates = validate_candidate_count(
+        parameter_grid,
+        optimization_config.max_candidates,
+    )
+
+    train_bars, test_bars = split_bars(bars, optimization_config.train_fraction)
+    ranked = rank_candidates(
+        train_bars,
+        candidates,
+        backtest_config=backtest_config,
+        objective=objective,
+        min_train_trades=optimization_config.min_train_trades,
+    )
 
     best_config = None
     out_of_sample_result = None
