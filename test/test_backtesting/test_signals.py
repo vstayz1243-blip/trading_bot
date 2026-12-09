@@ -173,7 +173,6 @@ def test_orders_respect_tolerance_and_limits():
         ({"holdings": {"Z": 1.0}, "cash": 0.0}, "outside"),
         ({"holdings": {"A": -1.0}, "cash": 0.0}, "non-negative"),
         ({"holdings": {}, "cash": -5.0}, "cash"),
-        ({"backtest_config": BacktestConfig(stop_loss_pct=0.05)}, "stop_loss_pct"),
     ],
 )
 def test_invalid_inputs_are_rejected(kwargs, message):
@@ -248,9 +247,10 @@ def test_signals_cli_prints_a_read_only_report(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "Signals as of" in output and "Estimated orders" not in output
 
-    with pytest.raises(SystemExit):
-        main(["signals", "--snapshots", snapshots_arg, "--stop-loss-pct", "0.05"])
-    assert "stop_loss_pct" in capsys.readouterr().err
+    assert main(["signals", "--snapshots", snapshots_arg, "--trend-fast-period", "10",
+                 "--trend-slow-period", "40", "--cash", "1000",
+                 "--stop-loss-pct", "0.05"]) == 0
+    assert "stop ~" in capsys.readouterr().out
 
 
 def test_holdings_option_parses_ticker_pairs():
@@ -288,3 +288,46 @@ def test_state_since_is_marked_as_lower_bound_when_history_is_short():
     long = {"A": ASSETS["A"]}
     (full,) = build_signal_report(long, TREND, now=NOW).signals
     assert not full.state_since_is_lower_bound
+
+
+def test_entries_carry_the_stop_price_with_a_stop_loss():
+    config = BacktestConfig(stop_loss_pct=0.05)
+
+    report = build_signal_report(ASSETS, TREND, backtest_config=config,
+                                 holdings={}, cash=1_000.0, now=NOW)
+
+    entries = [o for o in report.orders if o.reason == "entry"]
+    assert entries
+    for order in entries:
+        assert order.stop_price == pytest.approx(order.estimated_price * 1.0005 * 0.95)
+    plain = build_signal_report(ASSETS, TREND, holdings={}, cash=1_000.0, now=NOW)
+    assert all(o.stop_price is None for o in plain.orders)
+
+
+def test_event_strategy_waits_for_a_new_buy_after_a_stop():
+    from backtesting.models import StrategyConfig
+
+    sma_rsi = StrategyConfig(5, 20, 7, 40.0, 80.0)
+    # A zig-zag uptrend with a sharp one-day drop every 25 bars: RSI dips
+    # below 40 and recovers while the SMA trend stays bullish.
+    closes = [100.0]
+    for i in range(1, 300):
+        closes.append(closes[-1] + (-5.0 if i % 25 == 0 else 1.2 if i % 2 == 0 else -0.6))
+    choppy = bars_from(closes)
+    # Find a cut where the state is invested but the last signal is not BUY.
+    for cut in range(60, 300):
+        report = build_signal_report({"A": choppy[:cut]}, sma_rsi, now=NOW)
+        (signal,) = report.signals
+        if signal.invested and signal.last_signal != "BUY":
+            break
+    else:
+        pytest.fail("fixture has no invested bar without a fresh BUY")
+
+    stopped = build_signal_report({"A": choppy[:cut]}, sma_rsi,
+                                  backtest_config=BacktestConfig(stop_loss_pct=0.05),
+                                  holdings={}, cash=1_000.0, now=NOW)
+    plain = build_signal_report({"A": choppy[:cut]}, sma_rsi,
+                                holdings={}, cash=1_000.0, now=NOW)
+
+    assert stopped.orders == () and stopped.awaiting_buy == ("A",)
+    assert [o.reason for o in plain.orders] == ["entry"] and plain.awaiting_buy == ()

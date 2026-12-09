@@ -15,6 +15,13 @@ between rebalancing bars they drift with prices. Sells are executed before
 buys, and if buys need more cash than is available they are scaled down
 proportionally, so the account never borrows.
 
+With ``stop_loss_pct``, every entry places a stop that far below its fill,
+as in the engine: when a bar's low reaches it the whole position is sold at
+the stop price, or at the open if the bar gaps below it, minus slippage and
+the exit fee. Rebalancing buys do not move the stop. After a stop the asset
+is only bought again on a new BUY signal, as the engine re-enters; the
+always-invested benchmark never uses a stop.
+
 The bars of all assets are aligned to the timestamps they have in common, so
 an asset can only be traded on bars where every asset has a price. The
 indicators of each asset are computed causally on its aligned bars, and the
@@ -42,7 +49,7 @@ from backtesting.strategies import create_strategy
 
 MAX_PORTFOLIO_ASSETS = 50
 FILL_SIDES = frozenset({"BUY", "SELL"})
-FILL_REASONS = frozenset({"signal", "rebalance"})
+FILL_REASONS = frozenset({"signal", "rebalance", "stop_loss"})
 # Trades smaller than this notional are skipped as rounding noise.
 MIN_TRADE_NOTIONAL = 1e-6
 
@@ -210,8 +217,6 @@ def run_portfolio_backtest(
         raise TypeError("portfolio_config must be a PortfolioConfig.")
     if not isinstance(backtest_config, BacktestConfig):
         raise TypeError("backtest_config must be a BacktestConfig.")
-    if backtest_config.stop_loss_pct is not None:
-        raise ValueError("Portfolio backtests do not support stop_loss_pct yet.")
 
     strategy = create_strategy(strategy_config)
     timestamps, aligned = align_bars(assets)
@@ -224,13 +229,13 @@ def run_portfolio_backtest(
     if warmup_bars >= len(timestamps) - 1:
         raise ValueError("warmup_bars leaves fewer than two bars to trade.")
 
-    invested = {
-        asset: invested_states(
+    signals = {
+        asset: list(
             strategy.generate_signals(strategy.calculate_indicators(list(bars)))
         )
         for asset, bars in aligned.items()
     }
-    always = {asset: [True] * len(timestamps) for asset in names}
+    always = {asset: ["BUY"] * len(timestamps) for asset in names}
 
     common = dict(
         timestamps=timestamps,
@@ -247,8 +252,8 @@ def run_portfolio_backtest(
         end=timestamps[-1],
         bars=len(timestamps) - warmup_bars,
         warmup_bars=warmup_bars,
-        strategy=_simulate(invested=invested, **common),
-        benchmark=_simulate(invested=always, **common),
+        strategy=_simulate(signals=signals, use_stops=True, **common),
+        benchmark=_simulate(signals=always, use_stops=False, **common),
     )
 
 
@@ -270,7 +275,8 @@ def _simulate(
     timestamps: tuple[datetime, ...],
     aligned: Mapping[str, tuple[OHLCVBar, ...]],
     weights: Mapping[str, float],
-    invested: Mapping[str, Sequence[bool]],
+    signals: Mapping[str, Sequence[str]],
+    use_stops: bool,
     warmup_bars: int,
     portfolio_config: PortfolioConfig,
     backtest_config: BacktestConfig,
@@ -281,6 +287,11 @@ def _simulate(
     max_position = backtest_config.max_position_value
     rebalance_bars = portfolio_config.rebalance_bars
     tolerance = portfolio_config.rebalance_tolerance
+    stop_loss_pct = backtest_config.stop_loss_pct if use_stops else None
+    invested = {asset: invested_states(values) for asset, values in signals.items()}
+    stop_prices: dict[str, float | None] = {asset: None for asset in aligned}
+    # Set after a stop exit: the asset waits for a new BUY signal.
+    stopped = {asset: False for asset in aligned}
 
     initial_capital = float(backtest_config.initial_capital)
     cash = initial_capital
@@ -310,6 +321,14 @@ def _simulate(
         for asset in aligned:
             # The previous bar's signal is executed at this bar's open.
             wanted = index > 0 and invested[asset][index - 1]
+            if stopped[asset]:
+                previous_signal = signals[asset][index - 1] if index > 0 else "HOLD"
+                if previous_signal == "BUY":
+                    stopped[asset] = False
+                else:
+                    wanted = False
+                    if previous_signal == "SELL":
+                        stopped[asset] = False
             held = quantities[asset] > 0
             current = quantities[asset] * opens[asset]
             target = weights[asset] * equity_open if wanted else 0.0
@@ -341,6 +360,7 @@ def _simulate(
             quantities[asset] -= quantity
             if quantities[asset] * opens[asset] < MIN_TRADE_NOTIONAL:
                 quantities[asset] = 0.0
+                stop_prices[asset] = None
             fills.append(
                 PortfolioFill(timestamp, asset, "SELL", quantity, price, fee, reason)
             )
@@ -358,9 +378,32 @@ def _simulate(
             cash = max(cash - notional - fee, 0.0)
             fees_paid += fee
             quantity = notional / price
+            if quantities[asset] == 0 and stop_loss_pct is not None:
+                stop_prices[asset] = price * (1.0 - stop_loss_pct)
             quantities[asset] += quantity
             fills.append(
                 PortfolioFill(timestamp, asset, "BUY", quantity, price, fee, reason)
+            )
+
+        # Resting stops, as in the engine: a gap below the stop fills at the
+        # open, otherwise at the stop once the low reaches it. A position
+        # entered at this open is protected for the rest of the bar.
+        for asset, bars in aligned.items():
+            stop = stop_prices[asset]
+            bar = bars[index]
+            if stop is None or quantities[asset] <= 0 or bar.low > stop:
+                continue
+            price = min(bar.open, stop) * (1.0 - slippage_rate)
+            quantity = quantities[asset]
+            notional = quantity * price
+            fee = notional * fee_rate
+            cash += notional - fee
+            fees_paid += fee
+            quantities[asset] = 0.0
+            stop_prices[asset] = None
+            stopped[asset] = True
+            fills.append(
+                PortfolioFill(timestamp, asset, "SELL", quantity, price, fee, "stop_loss")
             )
 
         closes = {asset: bars[index].close for asset, bars in aligned.items()}

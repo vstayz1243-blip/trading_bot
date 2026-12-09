@@ -1042,12 +1042,22 @@ def format_signals(report) -> str:
         if report.orders:
             lines.append("Estimated orders (at the last close, NOT submitted):")
             for order in report.orders:
+                stop = (
+                    f"  stop ~{order.stop_price:,.2f}"
+                    if order.stop_price is not None
+                    else ""
+                )
                 lines.append(
                     f"  {order.side:4s} {order.asset:8s} {order.quantity:12.4f} "
-                    f"~{order.estimated_notional:12,.2f}  ({order.reason})"
+                    f"~{order.estimated_notional:12,.2f}  ({order.reason}){stop}"
                 )
         else:
             lines.append("No orders needed.")
+        if report.awaiting_buy:
+            lines.append(
+                "Waiting for a new BUY signal after a stop (not held, no entry): "
+                + ", ".join(report.awaiting_buy)
+            )
     lines.append("Read-only report: nothing was sent to a broker.")
     return "\n".join(lines)
 

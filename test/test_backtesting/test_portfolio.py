@@ -253,7 +253,7 @@ def test_future_bars_do_not_change_earlier_equity():
     assert original.strategy.equity_curve[240:] != changed.strategy.equity_curve[240:]
 
 
-def test_position_limit_caps_every_holding_and_stop_loss_is_rejected():
+def test_position_limit_caps_every_holding():
     assets = {"A": wave(), "B": wave(drift=0.3, phase=1.0)}
 
     result = run_portfolio_backtest(
@@ -266,9 +266,6 @@ def test_position_limit_caps_every_holding_and_stop_loss_is_rejected():
         if fill.side == "BUY":
             assert fill.quantity * fill.price <= 1_000.0 + 1e-6
     assert max(result.strategy.exposure_curve) < 0.25
-
-    with pytest.raises(ValueError, match="stop_loss_pct"):
-        run_portfolio_backtest(assets, TREND, backtest_config=BacktestConfig(stop_loss_pct=0.05))
 
 
 def test_sma_rsi_strategy_also_runs_in_a_portfolio():
@@ -420,8 +417,74 @@ def test_portfolio_cli_writes_a_verified_report(tmp_path, capsys):
                 str(paths[0]),
                 "--report",
                 str(tmp_path / "y.json"),
-                "--stop-loss-pct",
-                "0.05",
+                "--rebalance-tolerance",
+                "1.5",
             ]
         )
-    assert "stop_loss_pct" in capsys.readouterr().err
+    assert "rebalance_tolerance" in capsys.readouterr().err
+
+
+# --- stop-loss -------------------------------------------------------------
+
+
+def dipping(count=500):
+    """Choppy prices with regular deep intraday dips, so stops trigger."""
+    bars = []
+    for i in range(count):
+        close = 100.0 + i * 0.3 + 6.0 * math.sin(i / 1.5) + 15.0 * math.sin(i / 40)
+        open_ = close * (1.0 - 0.004 * math.cos(i * 1.3))
+        low = min(open_, close) * (0.94 if i % 9 == 0 else 0.99)
+        bars.append(
+            OHLCVBar(START + timedelta(days=i), open_, max(open_, close) * 1.012, low, close, 1.0)
+        )
+    return tuple(bars)
+
+
+@pytest.mark.parametrize(
+    "strategy_config", [TREND, StrategyConfig(5, 20, 7, 40.0, 60.0)]
+)
+@pytest.mark.parametrize("stop_loss_pct", [0.02, 0.05])
+def test_single_asset_stops_match_the_engine(strategy_config, stop_loss_pct):
+    bars = dipping()
+    config = BacktestConfig(stop_loss_pct=stop_loss_pct)
+
+    result = run_portfolio_backtest(
+        {"A": bars},
+        strategy_config,
+        PortfolioConfig(rebalance_bars=None, warmup_bars=60),
+        config,
+    )
+    engine = BacktestEngine(strategy_config, config).run(list(bars), warmup_bars=60)
+
+    engine_stops = [t for t in engine.trades if t.exit_reason == "stop_loss"]
+    portfolio_stops = [f for f in result.strategy.fills if f.reason == "stop_loss"]
+    assert engine_stops, "fixture should trigger stops"
+    assert [f.timestamp for f in portfolio_stops] == [t.exit_time for t in engine_stops]
+    assert [f.price for f in portfolio_stops] == pytest.approx(
+        [t.exit_price for t in engine_stops]
+    )
+    assert result.strategy.equity_curve == pytest.approx(engine.equity_curve)
+    assert not [f for f in result.benchmark.fills if f.reason == "stop_loss"]
+
+
+def test_stops_stay_at_the_entry_fill_through_rebalancing():
+    assets = {"A": dipping(), "B": wave(drift=0.3, phase=1.0)}
+    result = run_portfolio_backtest(
+        assets,
+        TREND,
+        PortfolioConfig(rebalance_bars=1, warmup_bars=60),
+        BacktestConfig(stop_loss_pct=0.03),
+    )
+
+    opens = {bar.timestamp: bar.open for bar in assets["A"]}
+    entry = None
+    checked = 0
+    for fill in (f for f in result.strategy.fills if f.asset == "A"):
+        if fill.side == "BUY" and fill.reason == "signal":
+            entry = fill.price
+        elif fill.reason == "stop_loss":
+            stop = entry * (1 - 0.03)
+            assert fill.price == pytest.approx(min(opens[fill.timestamp], stop) * (1 - 0.0005))
+            checked += 1
+    assert checked
+    assert any(f.reason == "rebalance" and f.asset == "A" for f in result.strategy.fills)
