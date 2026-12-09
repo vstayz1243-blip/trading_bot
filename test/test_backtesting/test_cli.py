@@ -352,3 +352,26 @@ def test_main_without_subcommand_keeps_backtest_interface(tmp_path, monkeypatch)
 
     assert main(["--snapshot", "a.json", "--report", str(tmp_path / "r.json")]) == 0
     assert seen[0].snapshot.name == "a.json"
+
+
+def test_capture_records_repairs_in_the_snapshot_source(tmp_path):
+    from backtesting.snapshots import load_json_snapshot
+
+    class RepairingProvider(FakeProvider):
+        def fetch(self, ticker, period="1y", interval="1d", start=None, end=None, repair=False):
+            self.repair = repair
+            self.last_repairs = {"dropped": 3, "clamped": 1} if repair else {"dropped": 0, "clamped": 0}
+            return list(self.bars)
+
+    provider = RepairingProvider(make_snapshot().bars)
+    args = capture_args(tmp_path / "r.json", "--repair-ohlc")
+
+    path = capture_snapshot(args, provider_factory=lambda: provider)
+
+    assert provider.repair is True
+    assert load_json_snapshot(path).metadata.source == (
+        "yahoo_finance (repaired: 3 bars dropped, 1 high/low clamped)"
+    )
+    plain = capture_args(tmp_path / "p.json")
+    path = capture_snapshot(plain, provider_factory=lambda: FakeProvider(make_snapshot().bars))
+    assert load_json_snapshot(path).metadata.source == "yahoo_finance"

@@ -488,3 +488,92 @@ def test_stops_stay_at_the_entry_fill_through_rebalancing():
             checked += 1
     assert checked
     assert any(f.reason == "rebalance" and f.asset == "A" for f in result.strategy.fills)
+
+
+# --- proxy signals ---------------------------------------------------------
+
+
+def shifted(bars, factor=1.0, skip=()):
+    """The same dates with scaled prices, optionally missing some bars."""
+    return tuple(
+        OHLCVBar(b.timestamp, b.open * factor, b.high * factor, b.low * factor, b.close * factor, 1.0)
+        for i, b in enumerate(bars)
+        if i not in skip
+    )
+
+
+def test_a_proxy_identical_to_the_asset_gives_the_same_result():
+    assets = {"A": wave(), "B": wave(drift=0.3, phase=1.0)}
+    config = PortfolioConfig(warmup_bars=60)
+
+    plain = run_portfolio_backtest(assets, TREND, config)
+    proxied = run_portfolio_backtest(
+        assets, TREND, config, signal_bars={"A": shifted(assets["A"], 2.0)}
+    )
+
+    assert proxied.proxied_assets == ("A",)
+    assert proxied.strategy.equity_curve == pytest.approx(plain.strategy.equity_curve)
+    assert proxied.benchmark == plain.benchmark
+
+
+def test_proxy_dates_map_to_the_latest_proxy_bar_on_or_before():
+    from backtesting.portfolio import invested_states, proxy_signals
+    from backtesting.strategies import create_strategy
+
+    strategy = create_strategy(TREND)
+    proxy = wave()
+    gappy = shifted(proxy, skip=set(range(100, 300, 7)))
+    timestamps = [bar.timestamp for bar in proxy]
+
+    mapped = proxy_signals(strategy, gappy, timestamps)
+
+    states = invested_states(
+        strategy.generate_signals(strategy.calculate_indicators(list(gappy)))
+    )
+    dates = [bar.timestamp for bar in gappy]
+    for index, timestamp in enumerate(timestamps):
+        latest = max(i for i, d in enumerate(dates) if d <= timestamp)
+        if mapped[index] != "HOLD":
+            assert mapped[index] == ("BUY" if states[latest] else "SELL")
+    assert mapped[:39] == ["HOLD"] * 39
+
+
+def test_proxy_signals_are_causal():
+    assets = {"A": wave(), "B": wave(drift=0.3, phase=1.0)}
+    proxy = wave(drift=0.2, phase=0.5)
+    altered = proxy[:300] + shifted(proxy[300:], 0.5)
+    config = PortfolioConfig(warmup_bars=60)
+
+    original = run_portfolio_backtest(assets, TREND, config, signal_bars={"A": proxy})
+    changed = run_portfolio_backtest(assets, TREND, config, signal_bars={"A": altered})
+
+    # A proxy change on bar 300 can act at the earliest on bar 301's open.
+    assert original.strategy.equity_curve[: 301 - 60] == changed.strategy.equity_curve[: 301 - 60]
+    assert original.strategy.equity_curve != changed.strategy.equity_curve
+    with pytest.raises(ValueError, match="outside"):
+        run_portfolio_backtest(assets, TREND, config, signal_bars={"Z": proxy})
+
+
+def test_portfolio_cli_records_signal_snapshots(tmp_path):
+    a = save_json_snapshot(snapshot("AAA", wave()), tmp_path / "a.json")
+    b = save_json_snapshot(snapshot("BBB", wave(drift=0.3)), tmp_path / "b.json")
+    proxy = save_json_snapshot(snapshot("PROXY", wave(drift=0.2, phase=0.5)), tmp_path / "p.json")
+    args = build_portfolio_parser().parse_args(
+        [
+            "--snapshots", f"{a},{b}",
+            "--report", str(tmp_path / "out.json"),
+            "--trend-fast-period", "10", "--trend-slow-period", "40",
+            "--signal-snapshots", f"aaa={proxy}",
+        ]
+    )
+
+    path, result = asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))
+
+    report = load_portfolio_report(path)
+    assert result.proxied_assets == ("AAA",)
+    assert report["signal_snapshots"]["AAA"]["ticker"] == "PROXY"
+    assert "signals from proxies for AAA" in format_portfolio(result)
+
+    args.signal_snapshots = {"ZZZ": proxy}
+    with pytest.raises(ValueError, match="outside"):
+        asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))

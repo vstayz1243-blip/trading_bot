@@ -758,6 +758,40 @@ def _weights(value: str) -> dict[str, float]:
     return weights
 
 
+def _signal_snapshot_paths(value: str) -> dict[str, Path]:
+    paths: dict[str, Path] = {}
+    for item in value.split(","):
+        asset, separator, path = item.partition("=")
+        if not separator or not asset.strip() or not path.strip():
+            raise argparse.ArgumentTypeError(
+                f"expected ASSET=SNAPSHOT pairs, got {item!r}"
+            )
+        paths[asset.strip().upper()] = Path(path.strip())
+    return paths
+
+
+def _add_signal_snapshot_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--signal-snapshots",
+        type=_signal_snapshot_paths,
+        help=(
+            "Compute an asset's signals from another snapshot, as "
+            "ASSET=PATH pairs, e.g. IUSA.DE=data/backtests/long/spy-1d.json. "
+            "The proxy's bar of the same date or earlier decides."
+        ),
+    )
+
+
+def _load_signal_snapshots(args: argparse.Namespace, assets) -> dict:
+    paths = getattr(args, "signal_snapshots", None) or {}
+    unknown = set(paths) - set(assets)
+    if unknown:
+        raise ValueError(
+            f"--signal-snapshots names assets outside the portfolio: {sorted(unknown)}."
+        )
+    return {asset: load_snapshot(path) for asset, path in paths.items()}
+
+
 def build_portfolio_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backtesting.cli portfolio",
@@ -809,6 +843,7 @@ def build_portfolio_parser() -> argparse.ArgumentParser:
         type=int,
         help="Bars that only feed the indicators (default: strategy lookback).",
     )
+    _add_signal_snapshot_argument(parser)
     _add_memory_argument(parser)
     _add_risk_arguments(parser)
     parser.add_argument("--timeout", type=float, default=300.0)
@@ -836,6 +871,7 @@ async def run_portfolio_cli(
         if asset in snapshots:
             raise ValueError(f"Two snapshots are for {asset}.")
         snapshots[asset] = snapshot
+    signal_snapshots = _load_signal_snapshots(args, snapshots)
     strategy_config = _strategy_config(args)
     portfolio_config = _portfolio_config(args)
     backtest_config = _backtest_config(args)
@@ -851,6 +887,7 @@ async def run_portfolio_cli(
             portfolio_config=portfolio_config,
             backtest_config=backtest_config,
             metadata=_task_metadata(args),
+            signal_snapshots=signal_snapshots,
         )
         result = await _wait_with_resource_hint(
             orchestrator,
@@ -867,6 +904,7 @@ async def run_portfolio_cli(
             strategy_config=strategy_config,
             portfolio_config=portfolio_config,
             backtest_config=backtest_config,
+            signal_snapshots=signal_snapshots,
         )
         return path, result
     finally:
@@ -877,7 +915,12 @@ def format_portfolio(result) -> str:
     """A plain-text table of the portfolio and its always-invested benchmark."""
     lines = [
         f"{len(result.assets)} assets, {result.start.date()} to "
-        f"{result.end.date()} ({result.bars} bars)",
+        f"{result.end.date()} ({result.bars} bars)"
+        + (
+            f"; signals from proxies for {', '.join(result.proxied_assets)}"
+            if result.proxied_assets
+            else ""
+        ),
         f"{'portfolio':16s} {'return %':>9s} {'p.a. %':>7s} {'max DD %':>9s} "
         f"{'sharpe':>7s} {'exposure %':>11s} {'fills':>6s}",
     ]
@@ -952,6 +995,7 @@ def build_signals_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--cash", type=float, help="Current cash, with --holdings.")
+    _add_signal_snapshot_argument(parser)
     _add_risk_arguments(parser)
     return parser
 
@@ -965,6 +1009,7 @@ def run_signals_cli(args: argparse.Namespace):
         if asset in snapshots:
             raise ValueError(f"Two snapshots are for {asset}.")
         snapshots[asset] = snapshot
+    signal_snapshots = _load_signal_snapshots(args, snapshots)
     strategy_config = _strategy_config(args)
     portfolio_config = PortfolioConfig(
         weights=args.weights,
@@ -981,6 +1026,9 @@ def run_signals_cli(args: argparse.Namespace):
         backtest_config,
         holdings=holdings,
         cash=args.cash if holdings is not None else None,
+        signal_bars={
+            asset: snapshot.bars for asset, snapshot in signal_snapshots.items()
+        },
     )
     path = None
     if args.report is not None:
@@ -991,6 +1039,7 @@ def run_signals_cli(args: argparse.Namespace):
             strategy_config=strategy_config,
             portfolio_config=portfolio_config,
             backtest_config=backtest_config,
+            signal_snapshots=signal_snapshots,
         )
     return path, report
 
@@ -1027,9 +1076,14 @@ def format_signals(report) -> str:
         if signal.state_since_is_lower_bound:
             since = "<" + since
         lines.append(
-            f"{signal.asset:8s} {'invested' if signal.invested else 'cash':9s} "
+            f"{signal.asset:8s} "
+            f"{('invested' if signal.invested else 'cash') + ('*' if signal.proxied else ''):9s} "
             f"{since:11s} {signal.last_close:10.2f} {values} "
             f"{signal.target_weight * 100:9.1f}"
+        )
+    if any(signal.proxied for signal in report.signals):
+        lines.append(
+            "*: state, date and indicators come from the asset's signal snapshot."
         )
     if any(signal.state_since_is_lower_bound for signal in report.signals):
         lines.append(
@@ -1090,6 +1144,15 @@ def build_capture_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace an existing snapshot file.",
     )
+    parser.add_argument(
+        "--repair-ohlc",
+        action="store_true",
+        help=(
+            "Drop bars with missing or non-positive prices and move a High/Low "
+            "up to 1%% inside the candle body onto it (larger errors drop the "
+            "bar). The snapshot's source records the repairs."
+        ),
+    )
     return parser
 
 
@@ -1114,20 +1177,31 @@ def capture_snapshot(
         provider_factory = YahooFinanceDataProvider
 
     ticker = args.ticker.strip().upper()
-    bars = provider_factory().fetch(
+    provider = provider_factory()
+    fetch_options = {"repair": True} if getattr(args, "repair_ohlc", False) else {}
+    bars = provider.fetch(
         ticker,
         period=args.period,
         interval=args.interval,
         start=args.start,
         end=args.end,
+        **fetch_options,
     )
     captured_at = (now or (lambda: datetime.now(timezone.utc)))()
+    source = CAPTURE_SOURCE
+    repairs = getattr(provider, "last_repairs", None) if fetch_options else None
+    if repairs and (repairs["dropped"] or repairs["clamped"]):
+        # Record in the provenance that the data is not the raw download.
+        source = (
+            f"{CAPTURE_SOURCE} (repaired: {repairs['dropped']} bars dropped, "
+            f"{repairs['clamped']} high/low clamped)"
+        )
 
     snapshot = HistoricalDataSnapshot(
         metadata=HistoricalDataMetadata(
             ticker=ticker,
             interval=args.interval,
-            source=CAPTURE_SOURCE,
+            source=source,
             captured_at=captured_at,
             prices_adjusted=True,
         ),

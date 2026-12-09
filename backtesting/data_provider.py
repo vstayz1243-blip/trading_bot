@@ -18,6 +18,14 @@ class YahooFinanceDataProvider:
     # a rounding error below/above Open or Close. Only such float noise is
     # repaired; real inconsistencies are still rejected by OHLCVBar.
     ADJUSTMENT_TOLERANCE = 1e-9
+    # With repair=True, High/Low may be moved onto the candle body by at most
+    # this share of the close; larger inconsistencies drop the bar.
+    MAX_REPAIR_PCT = 0.01
+
+    def __init__(self) -> None:
+        # Counts of the last fetch's repairs: bars dropped and bars whose
+        # High/Low were moved onto the candle body.
+        self.last_repairs = {"dropped": 0, "clamped": 0}
 
     def fetch(
         self,
@@ -26,7 +34,17 @@ class YahooFinanceDataProvider:
         interval: str = "1d",
         start: str | None = None,
         end: str | None = None,
+        repair: bool = False,
     ) -> list[OHLCVBar]:
+        """Download bars; ``repair`` drops or fixes broken exchange rows.
+
+        Without ``repair`` any missing or inconsistent value is an error.
+        With it, rows with missing or non-positive prices are dropped, and a
+        High/Low up to ``MAX_REPAIR_PCT`` inside the candle body is moved
+        onto it; rows with larger inconsistencies are dropped. The counts
+        are kept in ``last_repairs``.
+        """
+        self.last_repairs = {"dropped": 0, "clamped": 0}
         if not isinstance(ticker, str) or not ticker.strip():
             raise ValueError("Ticker must not be empty.")
 
@@ -82,6 +100,14 @@ class YahooFinanceDataProvider:
         if data.index.has_duplicates:
             raise ValueError("Historical data contains duplicate timestamps.")
 
+        if repair:
+            prices = data[["Open", "High", "Low", "Close"]]
+            usable = ~data.isna().any(axis=1) & (prices > 0).all(axis=1)
+            self.last_repairs["dropped"] += int((~usable).sum())
+            data = data.loc[usable]
+            if data.empty:
+                raise ValueError(f"No usable historical data for {ticker}.")
+
         if data[list(self.REQUIRED_COLUMNS)].isna().any().any():
             raise ValueError("Historical data contains missing OHLCV values.")
 
@@ -97,6 +123,11 @@ class YahooFinanceDataProvider:
                 raise ValueError("Historical data contains non-finite values.")
 
             values = self._repair_rounding(values)
+            if repair:
+                values = self._repair_candle(values)
+                if values is None:
+                    self.last_repairs["dropped"] += 1
+                    continue
             bar_timestamp = pd.Timestamp(timestamp).to_pydatetime()
 
             if not isinstance(bar_timestamp, datetime):
@@ -117,6 +148,22 @@ class YahooFinanceDataProvider:
             raise ValueError(f"No valid historical bars returned for {ticker}.")
 
         return bars
+
+    def _repair_candle(self, values: dict[str, float]) -> dict[str, float] | None:
+        body_high = max(values["Open"], values["Close"])
+        body_low = min(values["Open"], values["Close"])
+        high_gap = max(body_high - values["High"], 0.0)
+        low_gap = max(values["Low"] - body_low, 0.0)
+        if high_gap == 0 and low_gap == 0:
+            return values
+        if max(high_gap, low_gap) > self.MAX_REPAIR_PCT * values["Close"]:
+            return None
+        self.last_repairs["clamped"] += 1
+        return {
+            **values,
+            "High": max(values["High"], body_high),
+            "Low": min(values["Low"], body_low),
+        }
 
     @classmethod
     def _repair_rounding(cls, values: dict[str, float]) -> dict[str, float]:

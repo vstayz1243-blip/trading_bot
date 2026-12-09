@@ -249,3 +249,42 @@ def test_fetch_still_rejects_real_ohlc_inconsistencies(provider, monkeypatch):
 
     with pytest.raises(ValueError, match="High"):
         provider.fetch("SPY")
+
+
+def broken_exchange_data():
+    return pd.DataFrame(
+        {
+            "Open": [100.0, 0.0, 101.0, 102.0, 103.0],
+            "High": [101.0, 101.0, 101.2, 102.5, 103.0],
+            "Low": [99.0, 99.0, 100.0, 101.0, 102.0],
+            # Bar 2: High 0.3 % below Close -> clamped; bar 3: Close 5 % above
+            # High -> dropped.
+            "Close": [100.5, 100.0, 101.5, 107.6, 102.5],
+            "Volume": [1, 0, 1, 1, 1],
+        },
+        index=pd.to_datetime(
+            ["2026-01-01", "2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07"]
+        ),
+    )
+
+
+def test_fetch_without_repair_rejects_broken_exchange_data(provider, monkeypatch):
+    monkeypatch.setattr(
+        "backtesting.data_provider.yf.download", lambda **kwargs: broken_exchange_data()
+    )
+
+    with pytest.raises(ValueError):
+        provider.fetch("IBCL.DE")
+
+
+def test_fetch_with_repair_drops_and_clamps_and_counts(provider, monkeypatch):
+    monkeypatch.setattr(
+        "backtesting.data_provider.yf.download", lambda **kwargs: broken_exchange_data()
+    )
+
+    bars = provider.fetch("IBCL.DE", repair=True)
+
+    assert [bar.timestamp.day for bar in bars] == [1, 5, 7]
+    assert bars[1].high == 101.5
+    assert provider.last_repairs == {"dropped": 2, "clamped": 1}
+    assert provider.fetch("IBCL.DE", repair=True) and provider.last_repairs["dropped"] == 2

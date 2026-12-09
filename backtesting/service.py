@@ -223,13 +223,22 @@ class BacktestService:
         backtest_config: BacktestConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         metadata: Mapping[str, Any] | None = None,
+        signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
     ) -> Task:
-        """Submit a portfolio backtest over several verified snapshots."""
+        """Submit a portfolio backtest over several verified snapshots.
+
+        ``signal_snapshots`` maps assets to proxy snapshots their signals are
+        computed from.
+        """
         if not isinstance(snapshots, Mapping) or not snapshots:
             raise ValueError("snapshots must be a non-empty mapping.")
         for snapshot in snapshots.values():
             if not isinstance(snapshot, HistoricalDataSnapshot):
                 raise TypeError("snapshots must map to HistoricalDataSnapshot.")
+        signal_snapshots = dict(signal_snapshots or {})
+        for snapshot in signal_snapshots.values():
+            if not isinstance(snapshot, HistoricalDataSnapshot):
+                raise TypeError("signal_snapshots must map to HistoricalDataSnapshot.")
 
         task_metadata = dict(metadata or {})
         if "historical_snapshots" in task_metadata:
@@ -238,6 +247,11 @@ class BacktestService:
             asset: snapshot_checksum(snapshot)
             for asset, snapshot in snapshots.items()
         }
+        if signal_snapshots:
+            task_metadata["signal_snapshots"] = {
+                asset: snapshot_checksum(snapshot)
+                for asset, snapshot in signal_snapshots.items()
+            }
 
         payload = {
             "assets": {
@@ -246,6 +260,10 @@ class BacktestService:
             "strategy_config": strategy_config,
             "portfolio_config": portfolio_config,
             "backtest_config": backtest_config,
+            "signal_bars": {
+                asset: tuple(snapshot.bars)
+                for asset, snapshot in signal_snapshots.items()
+            } or None,
         }
         return await self._computing.submit_task(
             TaskType.PORTFOLIO_ANALYSIS,

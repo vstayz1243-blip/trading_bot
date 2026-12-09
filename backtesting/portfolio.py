@@ -27,6 +27,14 @@ an asset can only be traded on bars where every asset has a price. The
 indicators of each asset are computed causally on its aligned bars, and the
 first ``warmup_bars`` aligned bars only feed them.
 
+Signals can come from another price series than the traded one
+(``signal_bars``), e.g. a US ETF steering its European UCITS counterpart.
+Each traded bar then uses the proxy's holding state on the latest proxy bar
+of the same calendar date or earlier. This is causal when the proxy's daily
+bar closes before the traded asset's next open, as US closes precede the
+next European open. Proxy signals are used as states (invested or not), so
+after a stop the asset re-enters as soon as the proxy is still invested.
+
 The benchmark is the same portfolio with every asset always invested,
 rebalanced on the same schedule and with the same costs, so the difference
 between the two is the effect of the signals alone.
@@ -34,6 +42,7 @@ between the two is the effect of the signals alone.
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -166,6 +175,8 @@ class PortfolioResult:
     warmup_bars: int
     strategy: PortfolioRun
     benchmark: PortfolioRun
+    # Assets whose signals came from a proxy series (signal_bars).
+    proxied_assets: tuple[str, ...] = ()
 
     @property
     def excess_return_pct(self) -> float:
@@ -209,8 +220,13 @@ def run_portfolio_backtest(
     strategy_config: AnyStrategyConfig,
     portfolio_config: PortfolioConfig | None = None,
     backtest_config: BacktestConfig | None = None,
+    signal_bars: Mapping[str, Sequence[OHLCVBar]] | None = None,
 ) -> PortfolioResult:
-    """Backtest ``strategy_config`` on every asset with one shared account."""
+    """Backtest ``strategy_config`` on every asset with one shared account.
+
+    ``signal_bars`` optionally maps traded assets to the bars their signals
+    are computed from (see the module docstring).
+    """
     portfolio_config = portfolio_config or PortfolioConfig()
     backtest_config = backtest_config or BacktestConfig()
     if not isinstance(portfolio_config, PortfolioConfig):
@@ -229,12 +245,18 @@ def run_portfolio_backtest(
     if warmup_bars >= len(timestamps) - 1:
         raise ValueError("warmup_bars leaves fewer than two bars to trade.")
 
-    signals = {
-        asset: list(
-            strategy.generate_signals(strategy.calculate_indicators(list(bars)))
-        )
-        for asset, bars in aligned.items()
-    }
+    signal_bars = dict(signal_bars or {})
+    unknown = set(signal_bars) - set(names)
+    if unknown:
+        raise ValueError(f"signal_bars name assets outside the portfolio: {sorted(unknown)}.")
+    signals = {}
+    for asset, bars in aligned.items():
+        if asset in signal_bars:
+            signals[asset] = proxy_signals(strategy, signal_bars[asset], timestamps)
+        else:
+            signals[asset] = list(
+                strategy.generate_signals(strategy.calculate_indicators(list(bars)))
+            )
     always = {asset: ["BUY"] * len(timestamps) for asset in names}
 
     common = dict(
@@ -254,7 +276,37 @@ def run_portfolio_backtest(
         warmup_bars=warmup_bars,
         strategy=_simulate(signals=signals, use_stops=True, **common),
         benchmark=_simulate(signals=always, use_stops=False, **common),
+        proxied_assets=tuple(asset for asset in names if asset in signal_bars),
     )
+
+
+def proxy_signals(
+    strategy,
+    proxy_bars: Sequence[OHLCVBar],
+    timestamps: Sequence[datetime],
+) -> list[str]:
+    """The proxy's holding state on each traded date, as BUY/SELL signals.
+
+    Each traded timestamp takes the state of the latest proxy bar on the
+    same calendar date or earlier; before the proxy's first signal it is
+    HOLD.
+    """
+    proxy_bars = list(proxy_bars)
+    if not proxy_bars or not all(isinstance(bar, OHLCVBar) for bar in proxy_bars):
+        raise ValueError("signal bars must be a non-empty sequence of OHLCVBar.")
+    raw = list(strategy.generate_signals(strategy.calculate_indicators(proxy_bars)))
+    states = invested_states(raw)
+    first = next((i for i, value in enumerate(raw) if value in ("BUY", "SELL")), None)
+    dates = [bar.timestamp.date() for bar in proxy_bars]
+
+    mapped = []
+    for timestamp in timestamps:
+        index = bisect.bisect_right(dates, timestamp.date()) - 1
+        if first is None or index < first:
+            mapped.append("HOLD")
+        else:
+            mapped.append("BUY" if states[index] else "SELL")
+    return mapped
 
 
 def invested_states(signals) -> list[bool]:
