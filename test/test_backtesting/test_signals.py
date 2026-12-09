@@ -331,3 +331,26 @@ def test_event_strategy_waits_for_a_new_buy_after_a_stop():
 
     assert stopped.orders == () and stopped.awaiting_buy == ("A",)
     assert [o.reason for o in plain.orders] == ["entry"] and plain.awaiting_buy == ()
+
+
+@pytest.mark.parametrize("cut", [150, 210, 270])
+def test_report_with_proxies_predicts_the_backtest(cut):
+    proxy = wave(drift=0.2, phase=0.5, level=90.0)
+    history = {asset: bars[:cut] for asset, bars in ASSETS.items()}
+    with_next = {asset: bars[: cut + 1] for asset, bars in ASSETS.items()}
+
+    report = build_signal_report(history, TREND, now=NOW, signal_bars={"A": proxy})
+    backtest = run_portfolio_backtest(
+        with_next,
+        TREND,
+        PortfolioConfig(rebalance_bars=None, warmup_bars=40),
+        signal_bars={"A": proxy},
+    )
+
+    by_asset = {signal.asset: signal for signal in report.signals}
+    assert by_asset["A"].proxied and not by_asset["B"].proxied
+    closes = [bar.close for bar in proxy[:cut]]
+    assert by_asset["A"].indicators["sma_slow"] == pytest.approx(sum(closes[-40:]) / 40)
+    assert by_asset["A"].last_close == ASSETS["A"][cut - 1].close
+    for signal in report.signals:
+        assert signal.invested == (backtest.strategy.final_quantities[signal.asset] > 0)

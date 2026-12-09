@@ -354,6 +354,7 @@ def save_portfolio_report(
     portfolio_config: PortfolioConfig,
     backtest_config: BacktestConfig,
     generated_at: datetime | None = None,
+    signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
 ) -> Path:
     """Persist a portfolio backtest with its always-invested benchmark."""
     if not isinstance(result, PortfolioResult):
@@ -380,6 +381,9 @@ def save_portfolio_report(
         "snapshots": {
             asset: _snapshot_to_dict(snapshots[asset]) for asset in result.assets
         },
+        "signal_snapshots": _signal_snapshots_to_dict(
+            signal_snapshots, result.proxied_assets
+        ),
         "strategy_config": _strategy_config_to_dict(strategy_config),
         "portfolio_config": {
             "weights": dict(result.weights),
@@ -421,6 +425,7 @@ def save_signal_report(
     portfolio_config: PortfolioConfig,
     backtest_config: BacktestConfig,
     generated_at: datetime | None = None,
+    signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
 ) -> Path:
     """Persist a read-only signal report; no order is implied or submitted."""
     if not isinstance(report, SignalReport):
@@ -450,6 +455,10 @@ def save_signal_report(
         "misaligned_assets": list(report.misaligned_assets),
         "orders_submitted": False,
         "snapshots": {asset: _snapshot_to_dict(snapshots[asset]) for asset in assets},
+        "signal_snapshots": _signal_snapshots_to_dict(
+            signal_snapshots,
+            tuple(signal.asset for signal in report.signals if signal.proxied),
+        ),
         "strategy_config": _strategy_config_to_dict(strategy_config),
         "portfolio_config": {
             "weights": portfolio_config.target_weights(assets),
@@ -468,6 +477,7 @@ def save_signal_report(
                 ),
                 "state_since_is_lower_bound": signal.state_since_is_lower_bound,
                 "last_signal": signal.last_signal,
+                "proxied": signal.proxied,
                 "last_close": signal.last_close,
                 "target_weight": signal.target_weight,
                 "indicators": dict(signal.indicators),
@@ -502,6 +512,21 @@ def load_signal_report(path: str | Path) -> dict[str, Any]:
     if payload.get("report_type") != SIGNAL_REPORT_TYPE:
         raise BacktestReportError("Signal report has an unexpected report type.")
     return payload
+
+
+def _signal_snapshots_to_dict(
+    signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None,
+    proxied_assets: tuple[str, ...],
+) -> dict[str, Any]:
+    signal_snapshots = dict(signal_snapshots or {})
+    if set(signal_snapshots) != set(proxied_assets):
+        raise ValueError("signal_snapshots must name exactly the proxied assets.")
+    for snapshot in signal_snapshots.values():
+        if not isinstance(snapshot, HistoricalDataSnapshot):
+            raise TypeError("signal_snapshots must map to HistoricalDataSnapshot.")
+    return {
+        asset: _snapshot_to_dict(signal_snapshots[asset]) for asset in proxied_assets
+    }
 
 
 def _portfolio_run_to_dict(run: PortfolioRun) -> dict[str, Any]:

@@ -150,6 +150,14 @@ body; such noise (relative tolerance 1e-9) is snapped to the body, larger
 inconsistencies are still rejected. Captured data is local input, not source
 code: do not commit it.
 
+Some exchange listings (e.g. Xetra) contain broken rows such as an open of 0
+or a High below the close. `--repair-ohlc` drops rows with missing or
+non-positive prices, moves a High/Low that lies at most 1 % inside the candle
+body onto it, and drops rows with larger errors. The snapshot's `source` then
+records the counts, e.g. `yahoo_finance (repaired: 15 bars dropped, 1
+high/low clamped)`. Without the flag such data is rejected. Capture after
+the market has closed: during trading hours the last bar is incomplete.
+
 For a complete offline run from a snapshot to a verified report, use:
 
 ```bash
@@ -403,6 +411,15 @@ an asset is only bought again on a new BUY signal. A one-asset portfolio
 with weight 1 and no rebalancing reproduces `BacktestEngine` (with or
 without a stop) and `run_buy_and_hold` exactly.
 
+Signals can come from another series than the traded one:
+`--signal-snapshots IUSA.DE=data/backtests/long/spy-1d.json` computes the
+signals of the UCITS ETF IUSA.DE from SPY and trades IUSA.DE at its own
+prices. Each traded bar uses the proxy's state on the latest proxy bar of the
+same date or earlier, which is causal when the proxy closes before the traded
+asset's next open (US closes precede the next European open). Proxy signals
+act as states, so after a stop the asset re-enters while the proxy is still
+invested. Reports record the proxy snapshots.
+
 The benchmark is the same portfolio always invested, with the same weights,
 rebalancing and costs, so the difference is the effect of the signals:
 
@@ -442,6 +459,10 @@ It warns when the data is more than five days old or the snapshots end on
 different dates, and marks a start date with `<` when the state already
 held at the first bar with enough history. Tests check that the report
 predicts exactly the position the portfolio backtest takes at the next bar.
+
+`--signal-snapshots` works as in the portfolio backtest; such assets are
+marked with `*`, and their state, start date and indicators are the
+proxy's, while prices and order sizes are the traded asset's.
 
 With `--stop-loss-pct`, entry orders show the stop the backtest would place
 (estimated from the last close plus slippage). The report cannot see whether

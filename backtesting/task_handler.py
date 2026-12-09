@@ -138,6 +138,7 @@ def run_portfolio_backtest_task(
     strategy_config: AnyStrategyConfig,
     portfolio_config: PortfolioConfig | None = None,
     backtest_config: BacktestConfig | None = None,
+    signal_bars: Mapping[str, Sequence[OHLCVBar]] | None = None,
 ) -> PortfolioResult:
     """Execute a portfolio backtest from a process-safe payload."""
 
@@ -145,6 +146,11 @@ def run_portfolio_backtest_task(
         raise ValueError("assets must be a non-empty mapping of bar tuples.")
     for bars in assets.values():
         _validate_bars(bars)
+    if signal_bars is not None:
+        if not isinstance(signal_bars, Mapping):
+            raise TypeError("signal_bars must be a mapping of bar tuples.")
+        for bars in signal_bars.values():
+            _validate_bars(bars)
 
     spec_for_config(strategy_config)
 
@@ -163,4 +169,5 @@ def run_portfolio_backtest_task(
         strategy_config,
         portfolio_config=portfolio_config,
         backtest_config=backtest_config,
+        signal_bars=signal_bars,
     )

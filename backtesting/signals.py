@@ -50,6 +50,8 @@ class AssetSignal:
     latest_own_bar: datetime | None = None
     state_since_is_lower_bound: bool = False
     last_signal: str = "HOLD"
+    # True when the state and indicators come from a proxy series.
+    proxied: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,8 +97,14 @@ def build_signal_report(
     holdings: Mapping[str, float] | None = None,
     cash: float | None = None,
     now: datetime | None = None,
+    signal_bars: Mapping[str, Sequence[OHLCVBar]] | None = None,
 ) -> SignalReport:
-    """Evaluate the portfolio decision rule at the last common bar."""
+    """Evaluate the portfolio decision rule at the last common bar.
+
+    ``signal_bars`` maps assets to proxy series their signals come from, as
+    in ``run_portfolio_backtest``: the proxy's bars up to the as-of date
+    decide the state, and the indicators shown are the proxy's.
+    """
     portfolio_config = portfolio_config or PortfolioConfig()
     backtest_config = backtest_config or BacktestConfig()
     if not isinstance(portfolio_config, PortfolioConfig):
@@ -116,11 +124,27 @@ def build_signal_report(
             f"({len(timestamps)} < {strategy_config.lookback_bars})."
         )
 
+    signal_bars = dict(signal_bars or {})
+    unknown = set(signal_bars) - set(names)
+    if unknown:
+        raise ValueError(f"signal_bars name assets outside the portfolio: {sorted(unknown)}.")
+
     as_of = timestamps[-1]
     signals = []
     for asset in names:
         bars = aligned[asset]
-        indicators = strategy.calculate_indicators(list(bars))
+        proxied = asset in signal_bars
+        if proxied:
+            source = [
+                bar for bar in signal_bars[asset]
+                if bar.timestamp.date() <= as_of.date()
+            ]
+            if len(source) < strategy_config.lookback_bars:
+                raise ValueError(f"Not enough signal bars for {asset}.")
+        else:
+            source = list(bars)
+        source_times = [bar.timestamp for bar in source]
+        indicators = strategy.calculate_indicators(source)
         raw_signals = strategy.generate_signals(indicators)
         states = invested_states(raw_signals)
         first_signal = next(
@@ -137,7 +161,7 @@ def build_signal_report(
             AssetSignal(
                 asset=asset,
                 invested=invested,
-                state_since=None if never_signalled else timestamps[since_index],
+                state_since=None if never_signalled else source_times[since_index],
                 last_close=bars[-1].close,
                 target_weight=weights[asset] if invested else 0.0,
                 indicators={
@@ -152,7 +176,13 @@ def build_signal_report(
                 state_since_is_lower_bound=(
                     not never_signalled and since_index == first_signal
                 ),
-                last_signal=str(raw_signals.iloc[-1]),
+                # Proxy signals are used as states, as in the backtest.
+                last_signal=(
+                    ("BUY" if invested else "SELL")
+                    if proxied and first_signal is not None
+                    else str(raw_signals.iloc[-1])
+                ),
+                proxied=proxied,
             )
         )
 
