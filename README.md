@@ -144,8 +144,11 @@ replaced with `--overwrite`:
 ```
 
 The snapshot records `source="yahoo_finance"`, `prices_adjusted=true` and the
-UTC capture time. Captured data is local input, not source code: do not commit
-it.
+UTC capture time. Price adjustment rescales each Yahoo column separately, so
+High/Low can land a float rounding error (around 1e-16) inside the candle
+body; such noise (relative tolerance 1e-9) is snapped to the body, larger
+inconsistencies are still rejected. Captured data is local input, not source
+code: do not commit it.
 
 For a complete offline run from a snapshot to a verified report, use:
 
@@ -273,7 +276,9 @@ every candidate is ranked on the training segment only, by Sharpe ratio or
 total return, and only the best candidate is backtested once on the later,
 unseen test segment. The test data never influences the choice, so the
 out-of-sample result is free of look-ahead bias. Candidates with fewer than
-`min_train_trades` training trades are ranked last and are never selected.
+`min_train_trades` training trades are ranked last and are never selected; a
+position still open at the end of training counts as a trade, so a trend
+follower that stays invested through a whole uptrend remains eligible.
 Grids are limited to 5,000 candidates.
 
 `BacktestService` registers the process-safe
@@ -337,7 +342,12 @@ window starts with the previous window's ending capital. A position still
 open at a window's end is valued at its liquidation value (close minus
 slippage and exit fee) and carried forward as cash. Windows without an
 eligible candidate stay in cash. Each test backtest is warmed up with its
-window's training bars (see above). The result also reports:
+window's training bars (see above), and each training segment with up to
+`lookback_bars` (the grid's longest indicator) of the bars before it, so long
+indicators are scored on the whole training segment. Closing and reopening a
+position at every window boundary costs fees and slippage that a
+continuously running bot would not pay; shorter `test_bars` make this drag
+larger. The result also reports:
 
 - a **buy-and-hold benchmark** over the same out-of-sample range, with the
   same fees and slippage (`excess_return_pct` is the difference in points);

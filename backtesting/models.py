@@ -78,6 +78,11 @@ class StrategyConfig:
     def strategy_name(self) -> str:
         return "sma_rsi"
 
+    @property
+    def lookback_bars(self) -> int:
+        """Bars needed before every indicator of this config is defined."""
+        return max(self.sma_slow_period, self.rsi_period + 1)
+
 
 @dataclass(frozen=True, slots=True)
 class TrendStrategyConfig:
@@ -105,6 +110,11 @@ class TrendStrategyConfig:
     @property
     def strategy_name(self) -> str:
         return "sma_crossover"
+
+    @property
+    def lookback_bars(self) -> int:
+        """Bars needed before every indicator of this config is defined."""
+        return self.slow_period
 
 
 AnyStrategyConfig = StrategyConfig | TrendStrategyConfig

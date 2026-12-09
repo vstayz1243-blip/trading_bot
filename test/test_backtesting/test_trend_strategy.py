@@ -391,3 +391,62 @@ def test_walk_forward_cli_runs_trend_strategy(tmp_path):
         w["best_config"] is None or w["best_config"]["strategy"] == "sma_crossover"
         for w in report["windows"]
     )
+
+
+def test_open_position_at_training_end_makes_a_trend_candidate_eligible():
+    from backtesting.optimization import OptimizationObjective, rank_candidates
+
+    rising = [
+        OHLCVBar(
+            timestamp=datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(days=i),
+            open=100.0 + i,
+            high=101.5 + i,
+            low=99.5 + i,
+            close=100.5 + i,
+            volume=1.0,
+        )
+        for i in range(120)
+    ]
+
+    (score,) = rank_candidates(
+        rising,
+        [TrendStrategyConfig(5, 20)],
+        backtest_config=BacktestConfig(),
+        objective=OptimizationObjective.SHARPE_RATIO,
+        min_train_trades=1,
+    )
+
+    assert score.train_summary.total_trades == 0
+    assert score.eligible
+
+
+def test_training_warmup_scores_long_periods_on_the_whole_segment():
+    from backtesting.optimization import OptimizationObjective, rank_candidates
+
+    bars = [
+        OHLCVBar(
+            timestamp=datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(days=i),
+            open=100.0 + i,
+            high=101.5 + i,
+            low=99.5 + i,
+            close=100.5 + i,
+            volume=1.0,
+        )
+        for i in range(260)
+    ]
+    kwargs = dict(
+        backtest_config=BacktestConfig(),
+        objective=OptimizationObjective.TOTAL_RETURN,
+        min_train_trades=0,
+    )
+
+    (cold,) = rank_candidates(bars[200:], [TrendStrategyConfig(50, 200)], **kwargs)
+    (warm,) = rank_candidates(
+        bars, [TrendStrategyConfig(50, 200)], warmup_bars=200, **kwargs
+    )
+
+    assert cold.train_summary.total_return_pct == 0.0
+    assert warm.train_summary.total_return_pct > 0.0
+    assert TrendStrategyConfig(50, 200).lookback_bars == 200
+    assert StrategyConfig(5, 20, 14).lookback_bars == 20
+    assert StrategyConfig(5, 10, 14).lookback_bars == 15

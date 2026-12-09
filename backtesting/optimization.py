@@ -168,11 +168,17 @@ def rank_candidates(
     backtest_config: BacktestConfig,
     objective: OptimizationObjective,
     min_train_trades: int,
+    warmup_bars: int = 0,
 ) -> tuple[CandidateScore, ...]:
     """Backtest every candidate on training bars and rank them by objective.
 
     Only ``train_bars`` are used, so callers control which data can
-    influence the ranking.
+    influence the ranking. The first ``warmup_bars`` of them only feed the
+    indicators and are neither traded nor scored.
+
+    A position still open at the end of training counts as a trade for
+    ``min_train_trades``: a trend follower that stays invested through a
+    whole uptrend has acted on its signal, even though it closed nothing.
     """
     scores: list[CandidateScore] = []
     for strategy_config in candidates:
@@ -180,17 +186,16 @@ def rank_candidates(
             strategy_config=strategy_config,
             backtest_config=backtest_config,
         )
-        summary = BacktestSummary.from_result(engine.run(list(train_bars)))
+        result = engine.run(list(train_bars), warmup_bars=warmup_bars)
+        summary = BacktestSummary.from_result(result)
         score = summary.score(objective)
+        traded = summary.total_trades + (result.open_position is not None)
         scores.append(
             CandidateScore(
                 strategy_config=strategy_config,
                 train_summary=summary,
                 score=score,
-                eligible=(
-                    summary.total_trades >= min_train_trades
-                    and math.isfinite(score)
-                ),
+                eligible=traded >= min_train_trades and math.isfinite(score),
             )
         )
 

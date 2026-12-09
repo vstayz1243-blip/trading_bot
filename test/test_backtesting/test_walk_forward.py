@@ -224,13 +224,18 @@ def test_each_window_selects_on_its_training_data_only():
 
     result = run_walk_forward(bars, GRID, backtest_config, CONFIG)
 
+    lookback = max(candidate.lookback_bars for candidate in GRID.candidates())
     for window, bounds in zip(result.windows, build_windows(len(bars), CONFIG)):
+        # Training is warmed up with earlier bars only; it never reaches
+        # train_end, so the test segment cannot influence the selection.
+        warmup_start = max(0, bounds.train_start - lookback)
         ranked = rank_candidates(
-            bars[bounds.train_start:bounds.train_end],
+            bars[warmup_start:bounds.train_end],
             GRID.candidates(),
             backtest_config=backtest_config,
             objective=CONFIG.objective,
             min_train_trades=CONFIG.min_train_trades,
+            warmup_bars=bounds.train_start - warmup_start,
         )
         assert window.best_candidate == ranked[0]
 
