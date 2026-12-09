@@ -161,6 +161,13 @@ class BacktestEngine:
 
         for index in range(warmup_bars, len(bars)):
             bar = bars[index]
+            # Cash held since the previous close earns interest first, so a
+            # run continued from an earlier one compounds without a gap.
+            if index > 0 and cash > 0:
+                cash *= self.backtest_config.cash_growth(
+                    bars[index - 1].timestamp,
+                    bar.timestamp,
+                )
             # Execute the previous candle's signal at this candle's open.
             if index > 0:
                 signal = signals.iloc[index - 1]

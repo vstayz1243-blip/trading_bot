@@ -253,6 +253,15 @@ def _add_risk_arguments(parser: argparse.ArgumentParser) -> None:
         help="Stop-loss distance below the entry fill, e.g. 0.05 for 5%%.",
     )
     group.add_argument(
+        "--cash-rate",
+        type=float,
+        default=0.0,
+        help=(
+            "Annual interest on uninvested cash, e.g. 0.02 for 2%% p.a. "
+            "(default: 0)."
+        ),
+    )
+    group.add_argument(
         "--live-risk-limits",
         action="store_true",
         help=(
@@ -280,6 +289,7 @@ def _backtest_config(args: argparse.Namespace) -> BacktestConfig:
         max_order_value=max_order_value,
         max_position_value=max_position_value,
         stop_loss_pct=args.stop_loss_pct,
+        cash_rate=args.cash_rate,
     )
 
 

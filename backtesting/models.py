@@ -130,6 +130,9 @@ class BacktestConfig:
     max_order_value: float | None = None
     max_position_value: float | None = None
     stop_loss_pct: float | None = None
+    # Annual interest earned on uninvested cash (e.g. 0.02 for 2 % p.a.),
+    # compounded over calendar time between bars. 0 keeps cash idle.
+    cash_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if (
@@ -169,6 +172,20 @@ class BacktestConfig:
             or not 0 < self.stop_loss_pct < 1
         ):
             raise ValueError("stop_loss_pct must be between 0 and 1 or None.")
+
+        if (
+            isinstance(self.cash_rate, bool)
+            or not isinstance(self.cash_rate, (int, float))
+            or not 0 <= self.cash_rate < 1
+        ):
+            raise ValueError("cash_rate must be between 0 (inclusive) and 1.")
+
+    def cash_growth(self, start: datetime, end: datetime) -> float:
+        """Growth factor of cash held from ``start`` to ``end``."""
+        if self.cash_rate == 0:
+            return 1.0
+        years = (end - start).total_seconds() / (365.25 * 24 * 3600)
+        return (1.0 + self.cash_rate) ** max(years, 0.0)
 
     @property
     def max_entry_notional(self) -> float | None:

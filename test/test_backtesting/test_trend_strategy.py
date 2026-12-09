@@ -516,3 +516,92 @@ def test_walk_forward_holds_positions_across_window_boundaries():
     assert all(w.best_config is not None for w in result.windows)
     assert result.equity_curve == pytest.approx(continuous.equity_curve)
     assert result.summary.total_trades == continuous.total_trades
+
+
+# --- interest on cash ------------------------------------------------------
+
+
+@pytest.mark.parametrize("cash_rate", [-0.01, 1.0, True, "0.02"])
+def test_cash_rate_is_validated(cash_rate):
+    with pytest.raises(ValueError, match="cash_rate"):
+        BacktestConfig(cash_rate=cash_rate)
+
+
+def test_idle_cash_compounds_over_calendar_time():
+    falling = price_bars([200.0 - i * 0.2 for i in range(366)])
+    config = BacktestConfig(initial_capital=10_000.0, cash_rate=0.04)
+
+    result = BacktestEngine(TrendStrategyConfig(5, 20), config).run(falling)
+
+    assert result.total_trades == 0 and result.open_position is None
+    years = 365 / 365.25
+    assert result.final_capital == pytest.approx(10_000.0 * 1.04**years)
+    assert BacktestEngine(TrendStrategyConfig(5, 20)).run(falling).final_capital == 10_000.0
+
+
+def test_chained_runs_with_cash_interest_match_one_continuous_run():
+    bars = trending_bars()
+    config = TrendStrategyConfig(10, 40)
+    split = 230
+
+    continuous = BacktestEngine(config, BacktestConfig(cash_rate=0.03)).run(
+        bars, warmup_bars=100
+    )
+    first = BacktestEngine(config, BacktestConfig(cash_rate=0.03)).run(
+        bars[:split], warmup_bars=100
+    )
+    second = BacktestEngine(
+        config, BacktestConfig(initial_capital=first.final_capital, cash_rate=0.03)
+    ).run(bars, warmup_bars=split, initial_position=first.open_position)
+
+    assert first.equity_curve + second.equity_curve == pytest.approx(
+        continuous.equity_curve
+    )
+    assert continuous.final_capital > BacktestEngine(config).run(
+        bars, warmup_bars=100
+    ).final_capital
+
+
+def test_buy_and_hold_pays_interest_on_cash_beside_a_capped_position():
+    from backtesting.benchmark import run_buy_and_hold
+
+    bars = price_bars([100.0] * 366)
+    capped = BacktestConfig(max_order_value=4_000.0, cash_rate=0.05)
+
+    with_interest = run_buy_and_hold(bars, capped)
+    without = run_buy_and_hold(bars, BacktestConfig(max_order_value=4_000.0))
+
+    gained = with_interest.final_capital - without.final_capital
+    assert gained == pytest.approx(
+        (10_000.0 - 4_000.0 * 1.001) * (1.05 ** (365 / 365.25) - 1), rel=1e-6
+    )
+
+
+def test_cli_passes_cash_rate_into_backtest_config_and_report(tmp_path):
+    from backtesting.cli import _backtest_config
+    from backtesting.reporting import _backtest_config_to_dict
+
+    args = build_parser().parse_args(REQUIRED + ["--cash-rate", "0.02"])
+
+    config = _backtest_config(args)
+
+    assert config.cash_rate == 0.02
+    assert _backtest_config_to_dict(config)["cash_rate"] == 0.02
+    assert _backtest_config(build_parser().parse_args(REQUIRED)).cash_rate == 0.0
+
+
+def test_walk_forward_windows_without_selection_earn_cash_interest():
+    bars = trending_bars(400)
+    wf_config = WalkForwardConfig(train_bars=150, test_bars=50, min_train_trades=10_000)
+
+    idle = run_walk_forward(
+        bars, GRID, BacktestConfig(cash_rate=0.03), walk_forward_config=wf_config
+    )
+
+    assert all(w.best_config is None for w in idle.windows)
+    days = (idle.windows[-1].test_end - idle.windows[0].test_start).days + 1
+    assert idle.windows[-1].ending_capital == pytest.approx(
+        10_000.0 * 1.03 ** (days / 365.25)
+    )
+    assert len(idle.equity_curve) == sum(w.test_bars for w in idle.windows)
+    assert idle.windows[1].starting_capital == idle.windows[0].ending_capital
