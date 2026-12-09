@@ -8,7 +8,10 @@ evaluated with parameters chosen without knowledge of that bar.
 
 Each test backtest is warmed up with its window's training bars: they feed
 the indicators but are never traded or counted, so long indicator windows
-can still trade from the first test bar.
+can still trade from the first test bar. Likewise, each training segment is
+warmed up with up to ``lookback_bars`` of the grid's longest indicator taken
+from the bars before it (none exist before the first window), so every
+candidate is scored on the full training segment.
 
 The test segments are chained into one out-of-sample equity curve: each
 window starts with the capital the previous window ended with. A position
@@ -212,6 +215,7 @@ def run_walk_forward(
     backtest_config = backtest_config or BacktestConfig()
     candidates = validate_candidate_count(parameter_grid, config.max_candidates)
     bounds = build_windows(len(bars), config)
+    lookback = max(candidate.lookback_bars for candidate in candidates)
 
     capital = float(backtest_config.initial_capital)
     equity_curve: list[float] = []
@@ -226,12 +230,14 @@ def run_walk_forward(
         # test bar. Nothing is traded or counted on them.
         test_with_warmup = bars[window.train_start:window.test_end]
         warmup_bars = window.test_start - window.train_start
+        train_warmup_start = max(0, window.train_start - lookback)
         ranked = rank_candidates(
-            train,
+            bars[train_warmup_start:window.train_end],
             candidates,
             backtest_config=backtest_config,
             objective=config.objective,
             min_train_trades=config.min_train_trades,
+            warmup_bars=window.train_start - train_warmup_start,
         )
 
         starting_capital = capital

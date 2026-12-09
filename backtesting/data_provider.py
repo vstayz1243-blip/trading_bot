@@ -14,6 +14,10 @@ class YahooFinanceDataProvider:
     """Downloads and normalizes historical OHLCV data from Yahoo Finance."""
 
     REQUIRED_COLUMNS = ("Open", "High", "Low", "Close", "Volume")
+    # Price adjustment rescales each column separately, so High/Low can end up
+    # a rounding error below/above Open or Close. Only such float noise is
+    # repaired; real inconsistencies are still rejected by OHLCVBar.
+    ADJUSTMENT_TOLERANCE = 1e-9
 
     def fetch(
         self,
@@ -92,6 +96,7 @@ class YahooFinanceDataProvider:
             if not all(math.isfinite(value) for value in values.values()):
                 raise ValueError("Historical data contains non-finite values.")
 
+            values = self._repair_rounding(values)
             bar_timestamp = pd.Timestamp(timestamp).to_pydatetime()
 
             if not isinstance(bar_timestamp, datetime):
@@ -112,3 +117,18 @@ class YahooFinanceDataProvider:
             raise ValueError(f"No valid historical bars returned for {ticker}.")
 
         return bars
+
+    @classmethod
+    def _repair_rounding(cls, values: dict[str, float]) -> dict[str, float]:
+        body_high = max(values["Open"], values["Close"])
+        body_low = min(values["Open"], values["Close"])
+        tolerance = cls.ADJUSTMENT_TOLERANCE * max(abs(body_high), 1.0)
+        repaired = dict(values)
+
+        if body_high - tolerance <= values["High"] < body_high:
+            repaired["High"] = body_high
+
+        if body_low < values["Low"] <= body_low + tolerance:
+            repaired["Low"] = body_low
+
+        return repaired

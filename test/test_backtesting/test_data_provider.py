@@ -218,3 +218,34 @@ class TestYahooFinanceDataProvider:
 
         with pytest.raises(ValueError, match="Volume"):
             provider.fetch("AAPL")
+
+
+def test_fetch_repairs_float_noise_from_price_adjustment(provider, monkeypatch):
+    close = 104.09365844726562
+    data = pd.DataFrame(
+        {
+            "Open": [103.8, 102.0],
+            "High": [close - 1e-14, 104.0],
+            "Low": [102.9, 102.0 + 1e-14],
+            "Close": [close, 103.0],
+            "Volume": [1000, 1000],
+        },
+        index=pd.to_datetime(["2007-04-20", "2007-04-23"]),
+    )
+    monkeypatch.setattr("backtesting.data_provider.yf.download", lambda **kwargs: data)
+
+    first, second = provider.fetch("SPY")
+
+    assert first.high == close
+    assert second.low == 102.0
+
+
+def test_fetch_still_rejects_real_ohlc_inconsistencies(provider, monkeypatch):
+    data = pd.DataFrame(
+        {"Open": [100.0], "High": [99.0], "Low": [98.0], "Close": [100.5], "Volume": [1]},
+        index=pd.to_datetime(["2026-01-01"]),
+    )
+    monkeypatch.setattr("backtesting.data_provider.yf.download", lambda **kwargs: data)
+
+    with pytest.raises(ValueError, match="High"):
+        provider.fetch("SPY")
