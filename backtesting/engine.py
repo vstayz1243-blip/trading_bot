@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from datetime import datetime
 
 
-from backtesting.indicators import calculate_indicator_series
+# Imported for backwards compatibility with code that patches these names.
+from backtesting.indicators import calculate_indicator_series  # noqa: F401
 from backtesting.metrics import (
     calculate_max_drawdown,
     calculate_sharpe_ratio,
@@ -12,6 +13,7 @@ from backtesting.metrics import (
     calculate_win_rate,
 )
 from backtesting.models import (
+    AnyStrategyConfig,
     BacktestConfig,
     BacktestResult,
     OHLCVBar,
@@ -19,7 +21,8 @@ from backtesting.models import (
     StrategyConfig,
     Trade,
 )
-from backtesting.strategy import SMARsiStrategy
+from backtesting.strategies import create_strategy
+from backtesting.strategy import SMARsiStrategy  # noqa: F401
 
 
 @dataclass(slots=True)
@@ -37,12 +40,12 @@ class BacktestEngine:
 
     def __init__(
         self,
-        strategy_config: StrategyConfig | None = None,
+        strategy_config: AnyStrategyConfig | None = None,
         backtest_config: BacktestConfig | None = None,
     ) -> None:
         self.strategy_config = strategy_config or StrategyConfig()
         self.backtest_config = backtest_config or BacktestConfig()
-        self.strategy = SMARsiStrategy(self.strategy_config)
+        self.strategy = create_strategy(self.strategy_config)
 
     def run(
         self,
@@ -69,10 +72,7 @@ class BacktestEngine:
                 "warmup_bars must be an integer between 0 and len(bars) - 1."
             )
 
-        indicators = calculate_indicator_series(
-            bars,
-            self.strategy_config,
-        )
+        indicators = self.strategy.calculate_indicators(bars)
         signals = self.strategy.generate_signals(indicators)
 
         cash = float(self.backtest_config.initial_capital)

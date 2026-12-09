@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from backtesting.models import OHLCVBar, StrategyConfig
+from backtesting.models import OHLCVBar, StrategyConfig, TrendStrategyConfig
 
 
 def calculate_indicator_series(
@@ -77,6 +77,45 @@ def calculate_indicator_series(
             "sma_fast": sma_fast,
             "sma_slow": sma_slow,
             "rsi": rsi,
+        },
+        index=close.index,
+    )
+
+
+def calculate_trend_indicator_series(
+    bars: list[OHLCVBar],
+    config: TrendStrategyConfig,
+) -> pd.DataFrame:
+    """Causal fast and slow SMAs for the trend-following strategy."""
+    if not bars:
+        raise ValueError("At least one OHLCV bar is required.")
+
+    timestamps = [bar.timestamp for bar in bars]
+
+    if any(
+        current <= previous
+        for previous, current in zip(timestamps, timestamps[1:])
+    ):
+        raise ValueError("OHLCV timestamps must be strictly increasing.")
+
+    close = pd.Series(
+        [bar.close for bar in bars],
+        index=pd.DatetimeIndex(timestamps),
+        dtype="float64",
+        name="close",
+    )
+
+    return pd.DataFrame(
+        {
+            "close": close,
+            "sma_fast": close.rolling(
+                window=config.fast_period,
+                min_periods=config.fast_period,
+            ).mean(),
+            "sma_slow": close.rolling(
+                window=config.slow_period,
+                min_periods=config.slow_period,
+            ).mean(),
         },
         index=close.index,
     )

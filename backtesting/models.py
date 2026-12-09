@@ -74,6 +74,42 @@ class StrategyConfig:
         if not 0 < self.rsi_entry_level < self.rsi_exit_level < 100:
             raise ValueError("RSI levels must satisfy 0 < entry < exit < 100.")
 
+    @property
+    def strategy_name(self) -> str:
+        return "sma_rsi"
+
+
+@dataclass(frozen=True, slots=True)
+class TrendStrategyConfig:
+    """Long-only SMA crossover trend follower.
+
+    Holds a position while the fast SMA is above the slow SMA and exits
+    when it falls below.
+    """
+
+    fast_period: int = 50
+    slow_period: int = 200
+
+    def __post_init__(self) -> None:
+        if any(
+            isinstance(period, bool)
+            or not isinstance(period, int)
+            or period < 1
+            for period in (self.fast_period, self.slow_period)
+        ):
+            raise ValueError("SMA periods must be positive integers.")
+
+        if self.fast_period >= self.slow_period:
+            raise ValueError("Fast SMA period must be smaller than slow SMA.")
+
+    @property
+    def strategy_name(self) -> str:
+        return "sma_crossover"
+
+
+AnyStrategyConfig = StrategyConfig | TrendStrategyConfig
+STRATEGY_CONFIG_TYPES = (StrategyConfig, TrendStrategyConfig)
+
 
 @dataclass(frozen=True, slots=True)
 class BacktestConfig:

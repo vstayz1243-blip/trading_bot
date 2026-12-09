@@ -161,6 +161,81 @@ CLI options (`--help`). `--timeout` (default 300 seconds) bounds the backtest
 itself: it is passed to the CPU task as `timeout_seconds`, so a backtest that
 runs too long fails with `TaskTimeoutError` instead of blocking shutdown.
 
+### Strategies
+
+Two deterministic long-only strategies are available:
+
+- `StrategyConfig` (`sma_rsi`, default): enters on an RSI cross above the
+  entry level while the fast SMA is above the slow SMA; exits on a bearish
+  trend or an RSI cross above the exit level.
+- `TrendStrategyConfig` (`sma_crossover`): holds a position while the fast
+  SMA (default 50) is above the slow SMA (default 200) and exits when it
+  falls below. After a stop-loss exit it re-enters on the next bar if the
+  trend is still up.
+
+Strategies are registered once in `backtesting.strategies.STRATEGIES`
+(name, description, config type, grid type, signal class). The engine,
+optimizers, task handlers, reports and CLI look strategies up there, so a new
+strategy needs its config, grid and signal class plus one `StrategySpec`.
+`strategy_config_to_dict` / `strategy_config_from_dict` and the matching grid
+functions convert configurations to and from report JSON; a configuration
+without a `"strategy"` key is read as `sma_rsi`, as written by older reports.
+
+```bash
+.venv/bin/python -m backtesting.cli strategies   # list strategies and defaults
+```
+
+Optimization and walk-forward take a `ParameterGrid` (SMA/RSI) or a
+`TrendParameterGrid` (`fast_periods`, `slow_periods`); reports record the
+strategy name. On the command line, pass `--strategy sma_crossover` with
+`--trend-fast-period` / `--trend-slow-period` (backtest) or
+`--trend-fast-periods` / `--trend-slow-periods` (optimize, walk-forward).
+
+In walk-forward results, a position still open at a window's end is valued
+at liquidation value and re-entered in the next window if the trend holds;
+only closed trades count towards `total_trades`.
+
+#### Comparing strategies
+
+`compare` walk-forwards several strategies on the same snapshot with
+identical windows, costs and limits, prints a table next to buy-and-hold and
+writes a verified comparison report ranked by the out-of-sample objective:
+
+```bash
+.venv/bin/python -m backtesting.cli compare \
+  --snapshot data/backtests/spy-1d.json \
+  --report reports/spy-compare.json \
+  --strategies sma_rsi,sma_crossover \
+  --sma-fast-periods 5,10,20 --sma-slow-periods 30,50,100 --rsi-periods 7,14 \
+  --trend-fast-periods 10,20,50 --trend-slow-periods 50,100,200 \
+  --train-bars 504 --test-bars 63 --stop-loss-pct 0.05
+```
+
+#### Reusing a configuration from a report
+
+`--strategy-from-report` runs a plain backtest with the configuration a
+verified report recommends: the backtested one, an optimization's best one,
+a walk-forward's latest choice (`--report-selection most_common` for the
+most frequent one) or a comparison's top-ranked strategy
+(`--report-strategy` to pick another). In Python, use
+`load_report` and `strategy_config_from_report`.
+
+```bash
+.venv/bin/python -m backtesting.cli \
+  --snapshot data/backtests/spy-1d.json --report reports/spy-best.json \
+  --strategy-from-report reports/spy-compare.json
+```
+
+#### Waiting for resources
+
+Optimization, walk-forward and comparison tasks reserve the heavy-task
+budget (2 GiB by default) before they start. On a busy machine the scheduler
+keeps them queued; after 10 seconds the CLI says so on stderr instead of
+waiting silently until `--timeout`. Grid searches on daily data need far
+less memory (about 90 MiB was measured for a 72-candidate walk-forward on
+five years of bars), so `--estimated-memory-mb 256` lets them start without
+changing the global limits.
+
 ### Live-like risk limits
 
 By default a backtest invests all available capital on each entry and uses

@@ -4,17 +4,18 @@ from collections.abc import Sequence
 
 from backtesting.engine import BacktestEngine
 from backtesting.models import (
+    AnyStrategyConfig,
     BacktestConfig,
     BacktestResult,
     OHLCVBar,
-    StrategyConfig,
 )
 from backtesting.optimization import (
     OptimizationConfig,
     OptimizationResult,
-    ParameterGrid,
+    AnyParameterGrid,
     run_grid_search,
 )
+from backtesting.strategies import spec_for_config, spec_for_grid
 from backtesting.walk_forward import (
     WalkForwardConfig,
     WalkForwardResult,
@@ -25,7 +26,7 @@ from backtesting.walk_forward import (
 def run_backtest_task(
     *,
     bars: Sequence[OHLCVBar],
-    strategy_config: StrategyConfig | None = None,
+    strategy_config: AnyStrategyConfig | None = None,
     backtest_config: BacktestConfig | None = None,
 ) -> BacktestResult:
     """Execute a backtest from a process-safe payload."""
@@ -36,10 +37,8 @@ def run_backtest_task(
     if not all(isinstance(bar, OHLCVBar) for bar in bars):
         raise TypeError("All bars must be OHLCVBar instances.")
 
-    if strategy_config is not None and not isinstance(
-        strategy_config, StrategyConfig
-    ):
-        raise TypeError("strategy_config must be a StrategyConfig instance.")
+    if strategy_config is not None:
+        spec_for_config(strategy_config)
 
     if backtest_config is not None and not isinstance(
         backtest_config, BacktestConfig
@@ -65,7 +64,7 @@ def _validate_bars(bars: Sequence[OHLCVBar]) -> None:
 def run_strategy_optimization_task(
     *,
     bars: Sequence[OHLCVBar],
-    parameter_grid: ParameterGrid,
+    parameter_grid: AnyParameterGrid,
     backtest_config: BacktestConfig | None = None,
     optimization_config: OptimizationConfig | None = None,
 ) -> OptimizationResult:
@@ -73,8 +72,7 @@ def run_strategy_optimization_task(
 
     _validate_bars(bars)
 
-    if not isinstance(parameter_grid, ParameterGrid):
-        raise TypeError("parameter_grid must be a ParameterGrid instance.")
+    spec_for_grid(parameter_grid)
 
     if backtest_config is not None and not isinstance(
         backtest_config, BacktestConfig
@@ -99,7 +97,7 @@ def run_strategy_optimization_task(
 def run_walk_forward_task(
     *,
     bars: Sequence[OHLCVBar],
-    parameter_grid: ParameterGrid,
+    parameter_grid: AnyParameterGrid,
     backtest_config: BacktestConfig | None = None,
     walk_forward_config: WalkForwardConfig | None = None,
 ) -> WalkForwardResult:
@@ -107,8 +105,7 @@ def run_walk_forward_task(
 
     _validate_bars(bars)
 
-    if not isinstance(parameter_grid, ParameterGrid):
-        raise TypeError("parameter_grid must be a ParameterGrid instance.")
+    spec_for_grid(parameter_grid)
 
     if backtest_config is not None and not isinstance(
         backtest_config, BacktestConfig

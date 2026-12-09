@@ -7,15 +7,15 @@ from typing import Any
 from uuid import UUID
 
 from backtesting.models import (
+    AnyStrategyConfig,
     BacktestConfig,
     BacktestResult,
     OHLCVBar,
-    StrategyConfig,
 )
 from backtesting.optimization import (
     OptimizationConfig,
     OptimizationResult,
-    ParameterGrid,
+    AnyParameterGrid,
     validate_candidate_count,
 )
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
@@ -62,7 +62,7 @@ class BacktestService:
     async def submit(
         self,
         bars: Sequence[OHLCVBar],
-        strategy_config: StrategyConfig | None = None,
+        strategy_config: AnyStrategyConfig | None = None,
         backtest_config: BacktestConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         metadata: Mapping[str, Any] | None = None,
@@ -84,7 +84,7 @@ class BacktestService:
     async def submit_snapshot(
         self,
         snapshot: HistoricalDataSnapshot,
-        strategy_config: StrategyConfig | None = None,
+        strategy_config: AnyStrategyConfig | None = None,
         backtest_config: BacktestConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         metadata: Mapping[str, Any] | None = None,
@@ -106,7 +106,7 @@ class BacktestService:
     async def submit_optimization(
         self,
         bars: Sequence[OHLCVBar],
-        parameter_grid: ParameterGrid,
+        parameter_grid: AnyParameterGrid,
         backtest_config: BacktestConfig | None = None,
         optimization_config: OptimizationConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
@@ -136,7 +136,7 @@ class BacktestService:
     async def submit_snapshot_optimization(
         self,
         snapshot: HistoricalDataSnapshot,
-        parameter_grid: ParameterGrid,
+        parameter_grid: AnyParameterGrid,
         backtest_config: BacktestConfig | None = None,
         optimization_config: OptimizationConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
@@ -158,7 +158,7 @@ class BacktestService:
     async def submit_walk_forward(
         self,
         bars: Sequence[OHLCVBar],
-        parameter_grid: ParameterGrid,
+        parameter_grid: AnyParameterGrid,
         backtest_config: BacktestConfig | None = None,
         walk_forward_config: WalkForwardConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
@@ -190,7 +190,7 @@ class BacktestService:
     async def submit_snapshot_walk_forward(
         self,
         snapshot: HistoricalDataSnapshot,
-        parameter_grid: ParameterGrid,
+        parameter_grid: AnyParameterGrid,
         backtest_config: BacktestConfig | None = None,
         walk_forward_config: WalkForwardConfig | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
