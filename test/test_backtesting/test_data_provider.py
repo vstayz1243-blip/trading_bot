@@ -286,5 +286,27 @@ def test_fetch_with_repair_drops_and_clamps_and_counts(provider, monkeypatch):
 
     assert [bar.timestamp.day for bar in bars] == [1, 5, 7]
     assert bars[1].high == 101.5
-    assert provider.last_repairs == {"dropped": 2, "clamped": 1}
+    assert provider.last_repairs == {"dropped": 2, "clamped": 1, "spikes": 0}
     assert provider.fetch("IBCL.DE", repair=True) and provider.last_repairs["dropped"] == 2
+
+
+def test_repair_drops_isolated_spikes_but_keeps_real_moves(provider, monkeypatch):
+    closes = [1.40, 1.41, 1.55, 1.41, 1.42, 1.30, 1.29, 1.30]
+    # Bar 2 is a one-bar spike that reverts; bar 5 is a lasting move.
+    frame = pd.DataFrame(
+        {
+            "Open": closes,
+            "High": closes,
+            "Low": closes,
+            "Close": closes,
+            "Volume": [0] * len(closes),
+        },
+        index=pd.date_range("2008-01-01", periods=len(closes), freq="B"),
+    )
+    monkeypatch.setattr("backtesting.data_provider.yf.download", lambda **kwargs: frame)
+
+    assert len(provider.fetch("EURUSD=X")) == len(closes)
+    bars = provider.fetch("EURUSD=X", repair=True)
+
+    assert [bar.close for bar in bars] == [1.40, 1.41, 1.41, 1.42, 1.30, 1.29, 1.30]
+    assert provider.last_repairs["spikes"] == 1
