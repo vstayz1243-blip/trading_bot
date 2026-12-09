@@ -21,6 +21,7 @@ from backtesting.optimization import (
     OptimizationResult,
 )
 from backtesting.portfolio import PortfolioConfig, PortfolioResult, PortfolioRun
+from backtesting.signals import SignalReport
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
 from backtesting.strategies import (
     parameter_grid_to_dict,
@@ -41,6 +42,7 @@ OPTIMIZATION_REPORT_TYPE = "strategy_optimization"
 WALK_FORWARD_REPORT_TYPE = "walk_forward_optimization"
 COMPARISON_REPORT_TYPE = "strategy_comparison"
 PORTFOLIO_REPORT_TYPE = "portfolio_backtest"
+SIGNAL_REPORT_TYPE = "portfolio_signals"
 
 
 class BacktestReportError(ValueError):
@@ -410,6 +412,95 @@ def load_portfolio_report(path: str | Path) -> dict[str, Any]:
     return payload
 
 
+def save_signal_report(
+    path: str | Path,
+    *,
+    snapshots: Mapping[str, HistoricalDataSnapshot],
+    report: SignalReport,
+    strategy_config: AnyStrategyConfig,
+    portfolio_config: PortfolioConfig,
+    backtest_config: BacktestConfig,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a read-only signal report; no order is implied or submitted."""
+    if not isinstance(report, SignalReport):
+        raise TypeError("report must be a SignalReport.")
+    assets = [signal.asset for signal in report.signals]
+    if set(snapshots) != set(assets):
+        raise ValueError("snapshots must name exactly the report's assets.")
+    for snapshot in snapshots.values():
+        if not isinstance(snapshot, HistoricalDataSnapshot):
+            raise TypeError("snapshots must map to HistoricalDataSnapshot.")
+    spec_for_config(strategy_config)
+    if not isinstance(portfolio_config, PortfolioConfig):
+        raise TypeError("portfolio_config must be a PortfolioConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": SIGNAL_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "as_of": report.as_of.isoformat(),
+        "stale": report.stale,
+        "misaligned_assets": list(report.misaligned_assets),
+        "orders_submitted": False,
+        "snapshots": {asset: _snapshot_to_dict(snapshots[asset]) for asset in assets},
+        "strategy_config": _strategy_config_to_dict(strategy_config),
+        "portfolio_config": {
+            "weights": portfolio_config.target_weights(assets),
+            "rebalance_tolerance": portfolio_config.rebalance_tolerance,
+        },
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "invested_weight": report.invested_weight,
+        "signals": [
+            {
+                "asset": signal.asset,
+                "invested": signal.invested,
+                "state_since": (
+                    None
+                    if signal.state_since is None
+                    else signal.state_since.isoformat()
+                ),
+                "state_since_is_lower_bound": signal.state_since_is_lower_bound,
+                "last_close": signal.last_close,
+                "target_weight": signal.target_weight,
+                "indicators": dict(signal.indicators),
+            }
+            for signal in report.signals
+        ],
+        "equity": report.equity,
+        "estimated_orders": [
+            {
+                "asset": order.asset,
+                "side": order.side,
+                "quantity": order.quantity,
+                "estimated_price": order.estimated_price,
+                "estimated_notional": order.estimated_notional,
+                "reason": order.reason,
+            }
+            for order in report.orders
+        ],
+    }
+    document = {
+        **payload,
+        "checksum_sha256": _checksum(payload),
+    }
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_signal_report(path: str | Path) -> dict[str, Any]:
+    """Load a signal report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Signal report")
+    if payload.get("report_type") != SIGNAL_REPORT_TYPE:
+        raise BacktestReportError("Signal report has an unexpected report type.")
+    return payload
+
+
 def _portfolio_run_to_dict(run: PortfolioRun) -> dict[str, Any]:
     return {
         "initial_capital": run.initial_capital,
@@ -457,6 +548,7 @@ def load_report(path: str | Path) -> dict[str, Any]:
         WALK_FORWARD_REPORT_TYPE,
         COMPARISON_REPORT_TYPE,
         PORTFOLIO_REPORT_TYPE,
+        SIGNAL_REPORT_TYPE,
     ):
         raise BacktestReportError(f"Unknown report type {report_type!r}.")
     return payload
@@ -476,13 +568,14 @@ def strategy_config_from_report(
       pick) or the one chosen most often ("most_common");
     - comparison report: the latest configuration of ``strategy``, or of the
       top-ranked strategy when ``strategy`` is None;
-    - portfolio report: the configuration applied to every asset.
+    - portfolio and signal reports: the configuration applied to every
+      asset.
     """
     if selection not in REPORT_SELECTIONS:
         raise ValueError(f"selection must be one of {list(REPORT_SELECTIONS)}.")
 
     report_type = report.get("report_type")
-    if report_type is None or report_type == PORTFOLIO_REPORT_TYPE:
+    if report_type in (None, PORTFOLIO_REPORT_TYPE, SIGNAL_REPORT_TYPE):
         data = report.get("strategy_config")
     elif report_type == OPTIMIZATION_REPORT_TYPE:
         data = report.get("best_config")

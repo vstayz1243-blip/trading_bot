@@ -225,7 +225,7 @@ def run_portfolio_backtest(
         raise ValueError("warmup_bars leaves fewer than two bars to trade.")
 
     invested = {
-        asset: _invested_states(
+        asset: invested_states(
             strategy.generate_signals(strategy.calculate_indicators(list(bars)))
         )
         for asset, bars in aligned.items()
@@ -252,7 +252,7 @@ def run_portfolio_backtest(
     )
 
 
-def _invested_states(signals) -> list[bool]:
+def invested_states(signals) -> list[bool]:
     """Turn BUY/SELL/HOLD signals into the desired holding state per bar."""
     states: list[bool] = []
     state = False

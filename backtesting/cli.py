@@ -30,10 +30,12 @@ from backtesting.reporting import (
     strategy_config_from_report,
     save_optimization_report,
     save_portfolio_report,
+    save_signal_report,
     save_walk_forward_report,
 )
 from backtesting.portfolio import PortfolioConfig
 from backtesting.service import BacktestService
+from backtesting.signals import build_signal_report
 from backtesting.snapshots import (
     HistoricalDataMetadata,
     HistoricalDataSnapshot,
@@ -65,6 +67,7 @@ STRATEGIES_COMMAND = "strategies"
 RESOURCE_WAIT_HINT_SECONDS = 10.0
 WALK_FORWARD_COMMAND = "walk-forward"
 PORTFOLIO_COMMAND = "portfolio"
+SIGNALS_COMMAND = "signals"
 
 
 class HistoricalDataProvider(Protocol):
@@ -887,6 +890,168 @@ def format_portfolio(result) -> str:
     return "\n".join(lines)
 
 
+def _holdings(value: str) -> dict[str, float]:
+    holdings: dict[str, float] = {}
+    for item in value.split(","):
+        asset, separator, quantity = item.partition("=")
+        if not separator or not asset.strip():
+            raise argparse.ArgumentTypeError(
+                f"expected ASSET=QUANTITY pairs, got {item!r}"
+            )
+        try:
+            holdings[asset.strip().upper()] = float(quantity)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"quantity of {asset.strip()} is not a number: {quantity!r}"
+            ) from exc
+    return holdings
+
+
+def build_signals_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli signals",
+        description=(
+            "Show what the portfolio strategy would hold at the next open, "
+            "from verified snapshots. Read-only: no broker is contacted and "
+            "no order is submitted."
+        ),
+    )
+    parser.add_argument(
+        "--snapshots",
+        required=True,
+        type=_path_list,
+        help="Comma-separated .json/.csv snapshots, one per asset.",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="Optional output path for a verified JSON signal report.",
+    )
+    parser.add_argument("--initial-capital", type=float, default=10_000.0)
+    parser.add_argument("--fee-rate", type=float, default=0.001)
+    parser.add_argument("--slippage-rate", type=float, default=0.0005)
+    _add_strategy_arguments(parser)
+    parser.set_defaults(strategy="sma_crossover")
+    parser.add_argument(
+        "--weights",
+        type=_weights,
+        help="Target weights as TICKER=WEIGHT pairs (default: equal weights).",
+    )
+    parser.add_argument(
+        "--rebalance-tolerance",
+        type=float,
+        default=0.0,
+        help="Skip rebalancing orders below this share of the equity.",
+    )
+    parser.add_argument(
+        "--holdings",
+        type=_holdings,
+        help=(
+            "Current quantities as TICKER=QUANTITY pairs, typed in by hand; "
+            "with --cash, estimates the orders that reach the targets."
+        ),
+    )
+    parser.add_argument("--cash", type=float, help="Current cash, with --holdings.")
+    _add_risk_arguments(parser)
+    return parser
+
+
+def run_signals_cli(args: argparse.Namespace):
+    """Build the read-only signal report and optionally save it."""
+    snapshots = {}
+    for path in args.snapshots:
+        snapshot = load_snapshot(path)
+        asset = snapshot.metadata.ticker.upper()
+        if asset in snapshots:
+            raise ValueError(f"Two snapshots are for {asset}.")
+        snapshots[asset] = snapshot
+    strategy_config = _strategy_config(args)
+    portfolio_config = PortfolioConfig(
+        weights=args.weights,
+        rebalance_tolerance=args.rebalance_tolerance,
+    )
+    backtest_config = _backtest_config(args)
+    holdings = args.holdings
+    if holdings is None and args.cash is not None:
+        holdings = {}
+    report = build_signal_report(
+        {asset: snapshot.bars for asset, snapshot in snapshots.items()},
+        strategy_config,
+        portfolio_config,
+        backtest_config,
+        holdings=holdings,
+        cash=args.cash if holdings is not None else None,
+    )
+    path = None
+    if args.report is not None:
+        path = save_signal_report(
+            args.report,
+            snapshots=snapshots,
+            report=report,
+            strategy_config=strategy_config,
+            portfolio_config=portfolio_config,
+            backtest_config=backtest_config,
+        )
+    return path, report
+
+
+def format_signals(report) -> str:
+    """A plain-text view of the signal report."""
+    lines = [
+        f"Signals as of {report.as_of.date()} ({report.strategy_name}); "
+        "act at the next open.",
+    ]
+    if report.stale:
+        lines.append(
+            "WARNING: the data is older than a few days; capture fresh "
+            "snapshots before relying on it."
+        )
+    if report.misaligned_assets:
+        lines.append(
+            "WARNING: these snapshots end later than the common date: "
+            + ", ".join(report.misaligned_assets)
+        )
+    indicator_names = sorted(
+        {name for signal in report.signals for name in signal.indicators} - {"close"}
+    )
+    header = f"{'asset':8s} {'state':9s} {'since':11s} {'close':>10s} " + " ".join(
+        f"{name:>10s}" for name in indicator_names
+    ) + f" {'target %':>9s}"
+    lines.append(header)
+    for signal in report.signals:
+        values = " ".join(
+            f"{value:10.2f}" if value is not None else f"{'-':>10s}"
+            for value in (signal.indicators.get(name) for name in indicator_names)
+        )
+        since = signal.state_since.date().isoformat() if signal.state_since else "-"
+        if signal.state_since_is_lower_bound:
+            since = "<" + since
+        lines.append(
+            f"{signal.asset:8s} {'invested' if signal.invested else 'cash':9s} "
+            f"{since:11s} {signal.last_close:10.2f} {values} "
+            f"{signal.target_weight * 100:9.1f}"
+        )
+    if any(signal.state_since_is_lower_bound for signal in report.signals):
+        lines.append(
+            "<date: the state already held when the data allowed the first "
+            "signal; load more history to see when it began."
+        )
+    lines.append(f"Invested share of the portfolio: {report.invested_weight * 100:.1f} %")
+    if report.equity is not None:
+        lines.append(f"Estimated equity at the last close: {report.equity:,.2f}")
+        if report.orders:
+            lines.append("Estimated orders (at the last close, NOT submitted):")
+            for order in report.orders:
+                lines.append(
+                    f"  {order.side:4s} {order.asset:8s} {order.quantity:12.4f} "
+                    f"~{order.estimated_notional:12,.2f}  ({order.reason})"
+                )
+        else:
+            lines.append("No orders needed.")
+    lines.append("Read-only report: nothing was sent to a broker.")
+    return "\n".join(lines)
+
+
 def build_capture_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backtesting.cli capture",
@@ -1018,6 +1183,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             portfolio_parser.error(str(exc))
         print(format_portfolio(result))
         print(f"Portfolio backtest completed. Verified report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == SIGNALS_COMMAND:
+        signals_parser = build_signals_parser()
+        signals_args = signals_parser.parse_args(arguments[1:])
+        try:
+            report_path, report = run_signals_cli(signals_args)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            signals_parser.error(str(exc))
+        print(format_signals(report))
+        if report_path is not None:
+            print(f"Verified signal report: {report_path}")
         return 0
 
     if arguments and arguments[0] == STRATEGIES_COMMAND:
