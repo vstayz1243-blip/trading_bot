@@ -396,9 +396,12 @@ with slippage and fees, bars are marked at liquidation value, sells run
 before buys and buys are scaled down rather than borrowing. Bars are aligned
 to the timestamps all assets share, and the first `--warmup-bars` (default:
 the strategy's `lookback_bars`) only feed the indicators. Order and position
-limits apply per asset; stop-losses are not supported yet. A one-asset
-portfolio with weight 1 and no rebalancing reproduces `BacktestEngine` and
-`run_buy_and_hold` exactly.
+limits apply per asset. `--stop-loss-pct` places a stop below each entry
+fill and executes it as the engine does (stop price, or the open on a gap,
+minus slippage and fees); rebalancing buys do not move it, and after a stop
+an asset is only bought again on a new BUY signal. A one-asset portfolio
+with weight 1 and no rebalancing reproduces `BacktestEngine` (with or
+without a stop) and `run_buy_and_hold` exactly.
 
 The benchmark is the same portfolio always invested, with the same weights,
 rebalancing and costs, so the difference is the effect of the signals:
@@ -439,7 +442,13 @@ It warns when the data is more than five days old or the snapshots end on
 different dates, and marks a start date with `<` when the state already
 held at the first bar with enough history. Tests check that the report
 predicts exactly the position the portfolio backtest takes at the next bar.
-Stop-losses are rejected, as in the portfolio backtest.
+
+With `--stop-loss-pct`, entry orders show the stop the backtest would place
+(estimated from the last close plus slippage). The report cannot see whether
+a holding was stopped out; the holdings typed in are taken as the truth. An
+asset that the signal keeps invested but that is not held gets an entry only
+on a fresh BUY signal, as the backtest re-enters after a stop; otherwise it
+is listed as waiting for one.
 
 ## Requirements
 

@@ -6,6 +6,13 @@ invested at the next open, its target weight, and the latest indicator
 values. Given current holdings and cash it also estimates the orders that
 would bring the portfolio to its targets, priced at the last close.
 
+With ``stop_loss_pct``, every estimated entry carries the stop price the
+backtest would place below its fill. The report cannot see whether a held
+position was stopped out; the holdings typed in are taken as the truth. An
+asset whose signal still says "invested" but which is not held only gets an
+entry order on a fresh BUY signal, as the backtest re-enters after a stop;
+otherwise it is listed as waiting for one.
+
 Nothing here talks to a broker, reads credentials or submits an order. The
 estimated orders are information for a human, not instructions for the bot.
 """
@@ -42,6 +49,7 @@ class AssetSignal:
     # common as-of timestamp when the snapshots end on different bars.
     latest_own_bar: datetime | None = None
     state_since_is_lower_bound: bool = False
+    last_signal: str = "HOLD"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +60,9 @@ class EstimatedOrder:
     estimated_price: float
     estimated_notional: float
     reason: str
+    # Stop the backtest would place below the entry fill, estimated from the
+    # last close plus slippage.
+    stop_price: float | None = None
 
     def __post_init__(self) -> None:
         if self.side not in {"BUY", "SELL"}:
@@ -70,6 +81,9 @@ class SignalReport:
     misaligned_assets: tuple[str, ...] = ()
     equity: float | None = None
     orders: tuple[EstimatedOrder, ...] = ()
+    # Invested by signal but not held: with a stop-loss they wait for a new
+    # BUY signal before an entry, as the backtest does after a stop.
+    awaiting_buy: tuple[str, ...] = ()
 
 
 def build_signal_report(
@@ -89,11 +103,6 @@ def build_signal_report(
         raise TypeError("portfolio_config must be a PortfolioConfig.")
     if not isinstance(backtest_config, BacktestConfig):
         raise TypeError("backtest_config must be a BacktestConfig.")
-    if backtest_config.stop_loss_pct is not None:
-        raise ValueError(
-            "The signal report follows the portfolio backtest, which does not "
-            "support stop_loss_pct yet."
-        )
     if (holdings is None) != (cash is None):
         raise ValueError("holdings and cash must be given together.")
 
@@ -143,6 +152,7 @@ def build_signal_report(
                 state_since_is_lower_bound=(
                     not never_signalled and since_index == first_signal
                 ),
+                last_signal=str(raw_signals.iloc[-1]),
             )
         )
 
@@ -155,8 +165,9 @@ def build_signal_report(
 
     equity = None
     orders: tuple[EstimatedOrder, ...] = ()
+    awaiting: tuple[str, ...] = ()
     if holdings is not None:
-        equity, orders = _estimate_orders(
+        equity, orders, awaiting = _estimate_orders(
             signals,
             holdings,
             cash,
@@ -174,6 +185,7 @@ def build_signal_report(
         misaligned_assets=misaligned,
         equity=equity,
         orders=orders,
+        awaiting_buy=awaiting,
     )
 
 
@@ -184,7 +196,7 @@ def _estimate_orders(
     weights: Mapping[str, float],
     portfolio_config: PortfolioConfig,
     backtest_config: BacktestConfig,
-) -> tuple[float, tuple[EstimatedOrder, ...]]:
+) -> tuple[float, tuple[EstimatedOrder, ...], tuple[str, ...]]:
     names = {signal.asset for signal in signals}
     unknown = set(holdings) - names
     if unknown:
@@ -211,8 +223,11 @@ def _estimate_orders(
     max_position = backtest_config.max_position_value
     max_order = backtest_config.max_order_value
     tolerance = portfolio_config.rebalance_tolerance
+    stop_loss_pct = backtest_config.stop_loss_pct
+    slippage_rate = backtest_config.slippage_rate
 
     orders = []
+    awaiting = []
     for signal in signals:
         quantity = float(holdings.get(signal.asset, 0.0))
         current = quantity * signal.last_close
@@ -227,6 +242,9 @@ def _estimate_orders(
 
         difference = target - current
         if quantity == 0:
+            if stop_loss_pct is not None and signal.last_signal != "BUY":
+                awaiting.append(signal.asset)
+                continue
             reason = "entry"
         elif abs(difference) <= tolerance * equity:
             continue
@@ -237,14 +255,23 @@ def _estimate_orders(
         if difference == 0:
             continue
         side = "BUY" if difference > 0 else "SELL"
-        orders.append(_order(signal, side, abs(difference), reason))
+        stop_price = None
+        if reason == "entry" and stop_loss_pct is not None:
+            stop_price = signal.last_close * (1.0 + slippage_rate) * (1.0 - stop_loss_pct)
+        orders.append(_order(signal, side, abs(difference), reason, stop_price))
 
     # Sells first, as the backtest executes them.
     orders.sort(key=lambda order: order.side != "SELL")
-    return equity, tuple(orders)
+    return equity, tuple(orders), tuple(awaiting)
 
 
-def _order(signal: AssetSignal, side: str, notional: float, reason: str) -> EstimatedOrder:
+def _order(
+    signal: AssetSignal,
+    side: str,
+    notional: float,
+    reason: str,
+    stop_price: float | None = None,
+) -> EstimatedOrder:
     return EstimatedOrder(
         asset=signal.asset,
         side=side,
@@ -252,4 +279,5 @@ def _order(signal: AssetSignal, side: str, notional: float, reason: str) -> Esti
         estimated_price=signal.last_close,
         estimated_notional=notional,
         reason=reason,
+        stop_price=stop_price,
     )

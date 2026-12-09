@@ -467,6 +467,7 @@ def save_signal_report(
                     else signal.state_since.isoformat()
                 ),
                 "state_since_is_lower_bound": signal.state_since_is_lower_bound,
+                "last_signal": signal.last_signal,
                 "last_close": signal.last_close,
                 "target_weight": signal.target_weight,
                 "indicators": dict(signal.indicators),
@@ -482,9 +483,11 @@ def save_signal_report(
                 "estimated_price": order.estimated_price,
                 "estimated_notional": order.estimated_notional,
                 "reason": order.reason,
+                "stop_price": order.stop_price,
             }
             for order in report.orders
         ],
+        "awaiting_buy": list(report.awaiting_buy),
     }
     document = {
         **payload,
