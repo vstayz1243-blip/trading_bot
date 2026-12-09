@@ -225,6 +225,7 @@ def test_each_window_selects_on_its_training_data_only():
     result = run_walk_forward(bars, GRID, backtest_config, CONFIG)
 
     lookback = max(candidate.lookback_bars for candidate in GRID.candidates())
+    carried = None
     for window, bounds in zip(result.windows, build_windows(len(bars), CONFIG)):
         # Training is warmed up with earlier bars only; it never reaches
         # train_end, so the test segment cannot influence the selection.
@@ -245,9 +246,11 @@ def test_each_window_selects_on_its_training_data_only():
         ).run(
             bars[bounds.train_start:bounds.test_end],
             warmup_bars=bounds.test_start - bounds.train_start,
+            initial_position=carried,
         )
         assert window.test_result == expected
         assert len(window.test_result.equity_curve) == window.test_bars
+        carried = expected.open_position
 
 
 def test_future_bars_do_not_change_earlier_windows():
