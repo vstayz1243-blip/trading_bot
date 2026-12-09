@@ -414,6 +414,33 @@ The command runs as a `PORTFOLIO_ANALYSIS` CPU task and writes a verified
 `portfolio_backtest` report with both runs' metrics, fills, equity and
 exposure curves; `--strategy-from-report` accepts it as well.
 
+### Signal report (read-only)
+
+`signals` evaluates the portfolio backtest's decision rule at the last bar
+the snapshots share: for each asset, whether it should be invested at the
+next open, since when, its latest indicator values and its target weight.
+With current quantities typed in by hand (`--holdings SPY=3,TLT=10`) and
+`--cash`, it also estimates the orders that would reach the targets, priced
+at the last close (exits, entries, and rebalancing beyond
+`--rebalance-tolerance`, capped by the order and position limits). Sells are
+listed before buys, as the backtest executes them.
+
+```bash
+.venv/bin/python -m backtesting.cli capture --ticker SPY --period 2y \
+  --out data/backtests/live/spy-1d.json --overwrite
+.venv/bin/python -m backtesting.cli signals \
+  --snapshots data/backtests/live/spy-1d.json,data/backtests/live/tlt-1d.json \
+  --report reports/signals/today.json
+```
+
+The report never contacts a broker, reads credentials or submits an order;
+the verified `portfolio_signals` report records `"orders_submitted": false`.
+It warns when the data is more than five days old or the snapshots end on
+different dates, and marks a start date with `<` when the state already
+held at the first bar with enough history. Tests check that the report
+predicts exactly the position the portfolio backtest takes at the next bar.
+Stop-losses are rejected, as in the portfolio backtest.
+
 ## Requirements
 
 - Python 3.14 (the development version currently in use)

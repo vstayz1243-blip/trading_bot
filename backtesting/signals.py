@@ -1,0 +1,255 @@
+"""Read-only report of what the portfolio strategy would do next.
+
+The report evaluates exactly the decision rule of the portfolio backtest at
+the last bar the assets have in common: for each asset, whether it should be
+invested at the next open, its target weight, and the latest indicator
+values. Given current holdings and cash it also estimates the orders that
+would bring the portfolio to its targets, priced at the last close.
+
+Nothing here talks to a broker, reads credentials or submits an order. The
+estimated orders are information for a human, not instructions for the bot.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from backtesting.models import AnyStrategyConfig, BacktestConfig, OHLCVBar
+from backtesting.portfolio import PortfolioConfig, align_bars, invested_states
+from backtesting.strategies import create_strategy
+
+# A report is flagged as stale when its last bar is older than this.
+STALE_AFTER_DAYS = 5
+ORDER_REASONS = frozenset({"entry", "exit", "rebalance"})
+
+
+@dataclass(frozen=True, slots=True)
+class AssetSignal:
+    asset: str
+    invested: bool
+    # When the current state began (first bar of the run); None if the
+    # indicators never produced a signal. If the state already held on the
+    # first bar with a signal, the data does not show when it began and
+    # ``state_since_is_lower_bound`` is True.
+    state_since: datetime | None
+    last_close: float
+    target_weight: float
+    indicators: Mapping[str, float | None] = field(default_factory=dict)
+    # Latest timestamp in the asset's own data, which may be later than the
+    # common as-of timestamp when the snapshots end on different bars.
+    latest_own_bar: datetime | None = None
+    state_since_is_lower_bound: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EstimatedOrder:
+    asset: str
+    side: str
+    quantity: float
+    estimated_price: float
+    estimated_notional: float
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.side not in {"BUY", "SELL"}:
+            raise ValueError("side must be BUY or SELL.")
+        if self.reason not in ORDER_REASONS:
+            raise ValueError(f"reason must be one of {sorted(ORDER_REASONS)}.")
+
+
+@dataclass(frozen=True, slots=True)
+class SignalReport:
+    as_of: datetime
+    strategy_name: str
+    signals: tuple[AssetSignal, ...]
+    invested_weight: float
+    stale: bool
+    misaligned_assets: tuple[str, ...] = ()
+    equity: float | None = None
+    orders: tuple[EstimatedOrder, ...] = ()
+
+
+def build_signal_report(
+    assets: Mapping[str, Sequence[OHLCVBar]],
+    strategy_config: AnyStrategyConfig,
+    portfolio_config: PortfolioConfig | None = None,
+    backtest_config: BacktestConfig | None = None,
+    *,
+    holdings: Mapping[str, float] | None = None,
+    cash: float | None = None,
+    now: datetime | None = None,
+) -> SignalReport:
+    """Evaluate the portfolio decision rule at the last common bar."""
+    portfolio_config = portfolio_config or PortfolioConfig()
+    backtest_config = backtest_config or BacktestConfig()
+    if not isinstance(portfolio_config, PortfolioConfig):
+        raise TypeError("portfolio_config must be a PortfolioConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+    if backtest_config.stop_loss_pct is not None:
+        raise ValueError(
+            "The signal report follows the portfolio backtest, which does not "
+            "support stop_loss_pct yet."
+        )
+    if (holdings is None) != (cash is None):
+        raise ValueError("holdings and cash must be given together.")
+
+    strategy = create_strategy(strategy_config)
+    timestamps, aligned = align_bars(assets)
+    names = tuple(aligned)
+    weights = portfolio_config.target_weights(names)
+    if len(timestamps) < strategy_config.lookback_bars:
+        raise ValueError(
+            "Not enough common bars for the strategy's indicators "
+            f"({len(timestamps)} < {strategy_config.lookback_bars})."
+        )
+
+    as_of = timestamps[-1]
+    signals = []
+    for asset in names:
+        bars = aligned[asset]
+        indicators = strategy.calculate_indicators(list(bars))
+        raw_signals = strategy.generate_signals(indicators)
+        states = invested_states(raw_signals)
+        first_signal = next(
+            (i for i, value in enumerate(raw_signals) if value in ("BUY", "SELL")),
+            None,
+        )
+        invested = states[-1]
+        since_index = len(states) - 1
+        while since_index > 0 and states[since_index - 1] == invested:
+            since_index -= 1
+        never_signalled = not invested and all(not state for state in states)
+        last_row = indicators.iloc[-1]
+        signals.append(
+            AssetSignal(
+                asset=asset,
+                invested=invested,
+                state_since=None if never_signalled else timestamps[since_index],
+                last_close=bars[-1].close,
+                target_weight=weights[asset] if invested else 0.0,
+                indicators={
+                    column: (
+                        None
+                        if not math.isfinite(float(last_row[column]))
+                        else float(last_row[column])
+                    )
+                    for column in indicators.columns
+                },
+                latest_own_bar=max(bar.timestamp for bar in assets[asset]),
+                state_since_is_lower_bound=(
+                    not never_signalled and since_index == first_signal
+                ),
+            )
+        )
+
+    now = now or datetime.now(timezone.utc)
+    reference = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=timezone.utc)
+    stale = (now - reference).days > STALE_AFTER_DAYS
+    misaligned = tuple(
+        signal.asset for signal in signals if signal.latest_own_bar != as_of
+    )
+
+    equity = None
+    orders: tuple[EstimatedOrder, ...] = ()
+    if holdings is not None:
+        equity, orders = _estimate_orders(
+            signals,
+            holdings,
+            cash,
+            weights,
+            portfolio_config,
+            backtest_config,
+        )
+
+    return SignalReport(
+        as_of=as_of,
+        strategy_name=strategy_config.strategy_name,
+        signals=tuple(signals),
+        invested_weight=sum(signal.target_weight for signal in signals),
+        stale=stale,
+        misaligned_assets=misaligned,
+        equity=equity,
+        orders=orders,
+    )
+
+
+def _estimate_orders(
+    signals: Sequence[AssetSignal],
+    holdings: Mapping[str, float],
+    cash: float,
+    weights: Mapping[str, float],
+    portfolio_config: PortfolioConfig,
+    backtest_config: BacktestConfig,
+) -> tuple[float, tuple[EstimatedOrder, ...]]:
+    names = {signal.asset for signal in signals}
+    unknown = set(holdings) - names
+    if unknown:
+        raise ValueError(f"Holdings name assets outside the portfolio: {sorted(unknown)}.")
+    for asset, quantity in holdings.items():
+        if (
+            isinstance(quantity, bool)
+            or not isinstance(quantity, (int, float))
+            or not math.isfinite(quantity)
+            or quantity < 0
+        ):
+            raise ValueError(f"Holding of {asset} must be a non-negative number.")
+    if (
+        isinstance(cash, bool)
+        or not isinstance(cash, (int, float))
+        or not math.isfinite(cash)
+        or cash < 0
+    ):
+        raise ValueError("cash must be a non-negative number.")
+
+    equity = float(cash) + sum(
+        holdings.get(signal.asset, 0.0) * signal.last_close for signal in signals
+    )
+    max_position = backtest_config.max_position_value
+    max_order = backtest_config.max_order_value
+    tolerance = portfolio_config.rebalance_tolerance
+
+    orders = []
+    for signal in signals:
+        quantity = float(holdings.get(signal.asset, 0.0))
+        current = quantity * signal.last_close
+        target = weights[signal.asset] * equity if signal.invested else 0.0
+        if max_position is not None:
+            target = min(target, max_position)
+
+        if not signal.invested:
+            if quantity > 0:
+                orders.append(_order(signal, "SELL", current, "exit"))
+            continue
+
+        difference = target - current
+        if quantity == 0:
+            reason = "entry"
+        elif abs(difference) <= tolerance * equity:
+            continue
+        else:
+            reason = "rebalance"
+        if difference > 0 and max_order is not None:
+            difference = min(difference, max_order)
+        if difference == 0:
+            continue
+        side = "BUY" if difference > 0 else "SELL"
+        orders.append(_order(signal, side, abs(difference), reason))
+
+    # Sells first, as the backtest executes them.
+    orders.sort(key=lambda order: order.side != "SELL")
+    return equity, tuple(orders)
+
+
+def _order(signal: AssetSignal, side: str, notional: float, reason: str) -> EstimatedOrder:
+    return EstimatedOrder(
+        asset=signal.asset,
+        side=side,
+        quantity=notional / signal.last_close,
+        estimated_price=signal.last_close,
+        estimated_notional=notional,
+        reason=reason,
+    )
