@@ -1,0 +1,427 @@
+import asyncio
+import json
+import math
+import pickle
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backtesting.benchmark import run_buy_and_hold
+from backtesting.cli import (
+    _weights,
+    build_portfolio_parser,
+    format_portfolio,
+    main,
+    run_portfolio_cli,
+)
+from backtesting.engine import BacktestEngine
+from backtesting.models import BacktestConfig, OHLCVBar, StrategyConfig, TrendStrategyConfig
+from backtesting.portfolio import (
+    PortfolioConfig,
+    PortfolioResult,
+    align_bars,
+    run_portfolio_backtest,
+)
+from backtesting.reporting import (
+    BacktestReportError,
+    load_portfolio_report,
+    load_report,
+    save_portfolio_report,
+    strategy_config_from_report,
+)
+from backtesting.service import BacktestService
+from backtesting.snapshots import (
+    HistoricalDataMetadata,
+    HistoricalDataSnapshot,
+    save_json_snapshot,
+)
+from backtesting.strategies import strategy_config_to_dict
+from backtesting.task_handler import run_portfolio_backtest_task
+from computing.orchestrator import ComputingOrchestrator
+from config.computing import ComputingSettings
+
+START = datetime(2020, 1, 1, tzinfo=timezone.utc)
+TREND = TrendStrategyConfig(10, 40)
+
+
+def bars_from(closes, start=START):
+    return tuple(
+        OHLCVBar(
+            timestamp=start + timedelta(days=i),
+            open=close * (1.0 - 0.002 * math.cos(i)),
+            high=close * 1.01,
+            low=close * 0.99,
+            close=close,
+            volume=1_000.0,
+        )
+        for i, close in enumerate(closes)
+    )
+
+
+def wave(count=500, drift=0.15, period=40.0, phase=0.0, level=100.0):
+    return bars_from(
+        [level + i * drift + 25.0 * math.sin(i / period + phase) for i in range(count)]
+    )
+
+
+def snapshot(ticker, bars):
+    return HistoricalDataSnapshot(
+        metadata=HistoricalDataMetadata(
+            ticker=ticker,
+            interval="1d",
+            source="local-fixture",
+            captured_at=datetime(2025, 6, 1, tzinfo=timezone.utc),
+            prices_adjusted=True,
+        ),
+        bars=bars,
+    )
+
+
+class AlwaysAvailable:
+    def can_start(self, *args):
+        return True
+
+
+def make_orchestrator(resource_manager=None):
+    return ComputingOrchestrator(
+        settings=ComputingSettings(
+            max_cpu_workers=1,
+            max_llm_parallel=1,
+            max_total_tasks=2,
+            resource_check_interval=0.01,
+        ),
+        resource_manager=resource_manager or AlwaysAvailable(),
+    )
+
+
+# --- configuration and alignment ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"weights": {}},
+        {"weights": {"A": 0.7, "B": 0.4}},
+        {"weights": {"A": 0.0}},
+        {"weights": {"A": True}},
+        {"weights": {"": 0.5}},
+        {"rebalance_bars": 0},
+        {"rebalance_bars": 2.5},
+        {"rebalance_tolerance": 1.0},
+        {"rebalance_tolerance": -0.1},
+        {"warmup_bars": -1},
+    ],
+)
+def test_portfolio_config_rejects_invalid_values(kwargs):
+    with pytest.raises(ValueError):
+        PortfolioConfig(**kwargs)
+
+
+def test_weights_default_to_equal_and_must_name_the_assets():
+    assert PortfolioConfig().target_weights(("A", "B", "C", "D")) == {
+        "A": 0.25,
+        "B": 0.25,
+        "C": 0.25,
+        "D": 0.25,
+    }
+    partial = PortfolioConfig(weights={"A": 0.3, "B": 0.3})
+    assert partial.target_weights(("A", "B")) == {"A": 0.3, "B": 0.3}
+    with pytest.raises(ValueError, match="exactly"):
+        partial.target_weights(("A", "C"))
+
+
+def test_bars_are_aligned_to_common_timestamps():
+    a = wave(10)
+    b = tuple(bar for i, bar in enumerate(wave(12)) if i != 4)
+
+    timestamps, aligned = align_bars({"A": a, "B": b})
+
+    assert len(timestamps) == 9
+    assert a[4].timestamp not in timestamps
+    assert [bar.timestamp for bar in aligned["A"]] == list(timestamps)
+    assert [bar.timestamp for bar in aligned["B"]] == list(timestamps)
+
+    with pytest.raises(ValueError, match="duplicate"):
+        align_bars({"A": a + (a[-1],)})
+    with pytest.raises(ValueError, match="fewer than two"):
+        align_bars({"A": a, "B": wave(5, level=50.0)[:1]})
+    with pytest.raises(ValueError, match="At least one"):
+        align_bars({})
+
+
+# --- equivalence with the single-asset engine -------------------------------
+
+
+@pytest.mark.parametrize("cash_rate", [0.0, 0.02])
+def test_single_asset_portfolio_matches_engine_and_buy_and_hold(cash_rate):
+    bars = wave()
+    config = BacktestConfig(cash_rate=cash_rate)
+
+    result = run_portfolio_backtest(
+        {"A": bars},
+        TREND,
+        PortfolioConfig(rebalance_bars=None, warmup_bars=60),
+        config,
+    )
+
+    engine = BacktestEngine(TREND, config).run(list(bars), warmup_bars=60)
+    assert result.strategy.equity_curve == pytest.approx(engine.equity_curve)
+    assert len([f for f in result.strategy.fills if f.side == "BUY"]) == (
+        engine.total_trades + (engine.open_position is not None)
+    )
+
+    # Like the engine, the starting cash earns interest from the last
+    # warm-up close to the first trading bar.
+    funded = BacktestConfig(
+        initial_capital=10_000.0 * config.cash_growth(bars[59].timestamp, bars[60].timestamp),
+        cash_rate=cash_rate,
+    )
+    benchmark = run_buy_and_hold(bars[60:], funded)
+    assert result.benchmark.equity_curve == pytest.approx(benchmark.equity_curve)
+    assert result.start == bars[60].timestamp and result.bars == len(bars) - 60
+
+
+def test_warmup_defaults_to_the_strategy_lookback():
+    result = run_portfolio_backtest({"A": wave()}, TREND)
+
+    assert result.warmup_bars == TREND.lookback_bars == 40
+    with pytest.raises(ValueError, match="warmup_bars"):
+        run_portfolio_backtest({"A": wave(50)}, TREND, PortfolioConfig(warmup_bars=49))
+
+
+# --- portfolio behaviour ----------------------------------------------------
+
+
+def test_rebalancing_restores_target_weights_without_borrowing():
+    assets = {"A": wave(phase=0.0), "B": wave(drift=0.4, phase=2.0, level=80.0)}
+    config = PortfolioConfig(rebalance_bars=10, warmup_bars=60)
+
+    result = run_portfolio_backtest(assets, TREND, config)
+
+    benchmark = result.benchmark
+    assert all(value <= 1.0 + 1e-9 for value in benchmark.exposure_curve)
+    assert min(benchmark.exposure_curve) > 0.99
+    rebalances = [f for f in benchmark.fills if f.reason == "rebalance"]
+    assert rebalances
+    # After a rebalance the two holdings are worth the same.
+    day = rebalances[-1].timestamp
+    index = next(i for i, bar in enumerate(assets["A"]) if bar.timestamp == day)
+    values = [
+        benchmark_quantity(benchmark, asset, day) * assets[asset][index].open
+        for asset in ("A", "B")
+    ]
+    assert values[0] == pytest.approx(values[1], rel=0.01)
+
+
+def benchmark_quantity(run, asset, until):
+    quantity = 0.0
+    for fill in run.fills:
+        if fill.asset == asset and fill.timestamp <= until:
+            quantity += fill.quantity if fill.side == "BUY" else -fill.quantity
+    return quantity
+
+
+def test_uninvested_share_stays_in_cash():
+    falling = bars_from([300.0 - i * 0.4 for i in range(300)])
+    rising = bars_from([100.0 + i * 0.4 for i in range(300)])
+
+    result = run_portfolio_backtest(
+        {"DOWN": falling, "UP": rising},
+        TREND,
+        PortfolioConfig(rebalance_bars=5, warmup_bars=60),
+    )
+
+    assert {f.asset for f in result.strategy.fills} == {"UP"}
+    # UP is kept at half the equity; DOWN's half is never redistributed.
+    assert max(result.strategy.exposure_curve) < 0.52
+    assert result.strategy.max_drawdown_pct < result.benchmark.max_drawdown_pct
+
+
+def test_future_bars_do_not_change_earlier_equity():
+    a, b = wave(), wave(drift=0.3, phase=1.0)
+    altered_a = a[:300] + tuple(
+        OHLCVBar(bar.timestamp, bar.open * 3, bar.high * 3, bar.low * 3, bar.close * 3, 1.0)
+        for bar in a[300:]
+    )
+    config = PortfolioConfig(warmup_bars=60)
+
+    original = run_portfolio_backtest({"A": a, "B": b}, TREND, config)
+    changed = run_portfolio_backtest({"A": altered_a, "B": b}, TREND, config)
+
+    # Bar 299 is the last bar before the change (index 239 after warm-up).
+    assert original.strategy.equity_curve[:240] == changed.strategy.equity_curve[:240]
+    assert original.strategy.equity_curve[240:] != changed.strategy.equity_curve[240:]
+
+
+def test_position_limit_caps_every_holding_and_stop_loss_is_rejected():
+    assets = {"A": wave(), "B": wave(drift=0.3, phase=1.0)}
+
+    result = run_portfolio_backtest(
+        assets,
+        TREND,
+        PortfolioConfig(warmup_bars=60),
+        BacktestConfig(max_position_value=1_000.0),
+    )
+    for fill in result.strategy.fills:
+        if fill.side == "BUY":
+            assert fill.quantity * fill.price <= 1_000.0 + 1e-6
+    assert max(result.strategy.exposure_curve) < 0.25
+
+    with pytest.raises(ValueError, match="stop_loss_pct"):
+        run_portfolio_backtest(assets, TREND, backtest_config=BacktestConfig(stop_loss_pct=0.05))
+
+
+def test_sma_rsi_strategy_also_runs_in_a_portfolio():
+    choppy = bars_from(
+        [100.0 + i * 0.3 + 6.0 * math.sin(i / 1.5) + 15.0 * math.sin(i / 40) for i in range(400)]
+    )
+    result = run_portfolio_backtest(
+        {"A": choppy, "B": wave(drift=0.3, phase=1.0)},
+        StrategyConfig(5, 20, 7, 40.0, 60.0),
+    )
+
+    assert result.strategy.fills
+    assert result.strategy.equity_curve != result.benchmark.equity_curve
+
+
+# --- task, service, report and CLI ----------------------------------------
+
+
+def test_task_result_is_pickleable():
+    result = run_portfolio_backtest_task(
+        assets={"A": wave(), "B": wave(drift=0.3)},
+        strategy_config=TREND,
+        portfolio_config=PortfolioConfig(warmup_bars=60),
+    )
+
+    assert isinstance(result, PortfolioResult)
+    assert pickle.loads(pickle.dumps(result)) == result
+
+    with pytest.raises(ValueError, match="assets"):
+        run_portfolio_backtest_task(assets={}, strategy_config=TREND)
+    with pytest.raises(TypeError, match="portfolio_config"):
+        run_portfolio_backtest_task(
+            assets={"A": wave()}, strategy_config=TREND, portfolio_config={}
+        )
+
+
+def test_service_runs_portfolio_in_process_pool():
+    snapshots = {"A": snapshot("A", wave()), "B": snapshot("B", wave(drift=0.3))}
+
+    async def scenario():
+        orchestrator = make_orchestrator()
+        service = BacktestService(orchestrator)
+        try:
+            task = await service.submit_portfolio_snapshots(
+                snapshots, TREND, PortfolioConfig(warmup_bars=60)
+            )
+            assert set(task.metadata["historical_snapshots"]) == {"A", "B"}
+            return await service.wait_for_portfolio_result(task.task_id, timeout=60)
+        finally:
+            await orchestrator.shutdown()
+
+    result = asyncio.run(scenario())
+
+    assert result == run_portfolio_backtest(
+        {"A": snapshots["A"].bars, "B": snapshots["B"].bars},
+        TREND,
+        PortfolioConfig(warmup_bars=60),
+    )
+
+
+def test_portfolio_report_round_trip_and_tampering(tmp_path):
+    snapshots = {"A": snapshot("A", wave()), "B": snapshot("B", wave(drift=0.3))}
+    config = PortfolioConfig(warmup_bars=60)
+    result = run_portfolio_backtest(
+        {name: s.bars for name, s in snapshots.items()}, TREND, config
+    )
+
+    path = save_portfolio_report(
+        tmp_path / "portfolio.json",
+        snapshots=snapshots,
+        result=result,
+        strategy_config=TREND,
+        portfolio_config=config,
+        backtest_config=BacktestConfig(),
+    )
+    report = load_portfolio_report(path)
+
+    assert report["strategy_config"] == strategy_config_to_dict(TREND)
+    assert report["portfolio_config"]["weights"] == {"A": 0.5, "B": 0.5}
+    assert report["strategy"]["fill_count"] == len(result.strategy.fills)
+    assert report["benchmark_always_invested"]["equity_curve"] == list(
+        result.benchmark.equity_curve
+    )
+    assert strategy_config_from_report(load_report(path)) == TREND
+
+    document = json.loads(path.read_text())
+    document["strategy"]["total_return_pct"] += 1
+    path.write_text(json.dumps(document))
+    with pytest.raises(BacktestReportError, match="checksum"):
+        load_portfolio_report(path)
+
+
+def test_weights_option_parses_ticker_pairs():
+    assert _weights("spy=0.4, TLT=0.3") == {"SPY": 0.4, "TLT": 0.3}
+    for bad in ("SPY", "SPY=x", "=0.5"):
+        with pytest.raises(Exception):
+            _weights(bad)
+
+
+def test_portfolio_cli_writes_a_verified_report(tmp_path, capsys):
+    paths = [
+        save_json_snapshot(snapshot("aaa", wave()), tmp_path / "a.json"),
+        save_json_snapshot(snapshot("BBB", wave(drift=0.3)), tmp_path / "b.json"),
+    ]
+    args = build_portfolio_parser().parse_args(
+        [
+            "--snapshots",
+            ",".join(str(p) for p in paths),
+            "--report",
+            str(tmp_path / "out.json"),
+            "--trend-fast-period",
+            "10",
+            "--trend-slow-period",
+            "40",
+            "--weights",
+            "AAA=0.6,BBB=0.4",
+            "--rebalance-bars",
+            "0",
+            "--cash-rate",
+            "0.01",
+        ]
+    )
+    assert args.strategy == "sma_crossover"
+
+    path, result = asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))
+
+    report = load_portfolio_report(path)
+    assert report["portfolio_config"] == {
+        "weights": {"AAA": 0.6, "BBB": 0.4},
+        "rebalance_bars": None,
+        "rebalance_tolerance": 0.0,
+        "warmup_bars": 40,
+    }
+    assert report["backtest_config"]["cash_rate"] == 0.01
+    assert result.assets == ("AAA", "BBB")
+    assert "always_invested" in format_portfolio(result)
+
+    duplicate = build_portfolio_parser().parse_args(
+        ["--snapshots", f"{paths[0]},{paths[0]}", "--report", str(tmp_path / "x.json")]
+    )
+    with pytest.raises(ValueError, match="Two snapshots"):
+        asyncio.run(run_portfolio_cli(duplicate, orchestrator_factory=make_orchestrator))
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "portfolio",
+                "--snapshots",
+                str(paths[0]),
+                "--report",
+                str(tmp_path / "y.json"),
+                "--stop-loss-pct",
+                "0.05",
+            ]
+        )
+    assert "stop_loss_pct" in capsys.readouterr().err

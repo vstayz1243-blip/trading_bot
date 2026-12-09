@@ -29,8 +29,10 @@ from backtesting.reporting import (
     save_backtest_report,
     strategy_config_from_report,
     save_optimization_report,
+    save_portfolio_report,
     save_walk_forward_report,
 )
+from backtesting.portfolio import PortfolioConfig
 from backtesting.service import BacktestService
 from backtesting.snapshots import (
     HistoricalDataMetadata,
@@ -62,6 +64,7 @@ STRATEGIES_COMMAND = "strategies"
 # Print a hint when a task has not started after this many seconds.
 RESOURCE_WAIT_HINT_SECONDS = 10.0
 WALK_FORWARD_COMMAND = "walk-forward"
+PORTFOLIO_COMMAND = "portfolio"
 
 
 class HistoricalDataProvider(Protocol):
@@ -94,6 +97,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--initial-capital", type=float, default=10_000.0)
     parser.add_argument("--fee-rate", type=float, default=0.001)
     parser.add_argument("--slippage-rate", type=float, default=0.0005)
+    _add_strategy_arguments(parser)
+    _add_memory_argument(parser)
+    _add_risk_arguments(parser)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help=(
+            "Maximum seconds the backtest may run. The CPU task is failed "
+            "and its worker processes are terminated when it is exceeded."
+        ),
+    )
+    return parser
+
+
+def _add_strategy_arguments(parser: argparse.ArgumentParser) -> None:
+    """Options that select one strategy configuration (see _strategy_config)."""
     parser.add_argument("--sma-fast-period", type=int, default=20)
     parser.add_argument("--sma-slow-period", type=int, default=50)
     parser.add_argument("--rsi-period", type=int, default=14)
@@ -133,18 +153,6 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: the top-ranked one)."
         ),
     )
-    _add_memory_argument(parser)
-    _add_risk_arguments(parser)
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        default=300.0,
-        help=(
-            "Maximum seconds the backtest may run. The CPU task is failed "
-            "and its worker processes are terminated when it is exceeded."
-        ),
-    )
-    return parser
 
 
 def load_snapshot(path: Path):
@@ -723,6 +731,162 @@ def format_strategies() -> str:
     return "\n".join(lines)
 
 
+def _path_list(value: str) -> tuple[Path, ...]:
+    paths = tuple(Path(item.strip()) for item in value.split(",") if item.strip())
+    if not paths:
+        raise argparse.ArgumentTypeError("expected at least one snapshot path")
+    return paths
+
+
+def _weights(value: str) -> dict[str, float]:
+    weights: dict[str, float] = {}
+    for item in value.split(","):
+        asset, separator, weight = item.partition("=")
+        if not separator or not asset.strip():
+            raise argparse.ArgumentTypeError(
+                f"expected ASSET=WEIGHT pairs, got {item!r}"
+            )
+        try:
+            weights[asset.strip().upper()] = float(weight)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"weight of {asset.strip()} is not a number: {weight!r}"
+            ) from exc
+    return weights
+
+
+def build_portfolio_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli portfolio",
+        description=(
+            "Backtest one strategy on several verified snapshots with a "
+            "shared cash account and target weights, and compare it with "
+            "the same portfolio always invested."
+        ),
+    )
+    parser.add_argument(
+        "--snapshots",
+        required=True,
+        type=_path_list,
+        help="Comma-separated .json/.csv snapshots, one per asset.",
+    )
+    parser.add_argument(
+        "--report",
+        required=True,
+        type=Path,
+        help="Output path for the verified JSON portfolio report.",
+    )
+    parser.add_argument("--initial-capital", type=float, default=10_000.0)
+    parser.add_argument("--fee-rate", type=float, default=0.001)
+    parser.add_argument("--slippage-rate", type=float, default=0.0005)
+    _add_strategy_arguments(parser)
+    parser.set_defaults(strategy="sma_crossover")
+    parser.add_argument(
+        "--weights",
+        type=_weights,
+        help=(
+            "Target weights as TICKER=WEIGHT pairs, e.g. SPY=0.4,TLT=0.3 "
+            "(default: equal weights; the rest of 1 stays cash)."
+        ),
+    )
+    parser.add_argument(
+        "--rebalance-bars",
+        type=int,
+        default=21,
+        help="Bars between rebalancing held positions; 0 never rebalances.",
+    )
+    parser.add_argument(
+        "--rebalance-tolerance",
+        type=float,
+        default=0.0,
+        help="Skip rebalancing trades below this share of the equity.",
+    )
+    parser.add_argument(
+        "--warmup-bars",
+        type=int,
+        help="Bars that only feed the indicators (default: strategy lookback).",
+    )
+    _add_memory_argument(parser)
+    _add_risk_arguments(parser)
+    parser.add_argument("--timeout", type=float, default=300.0)
+    return parser
+
+
+def _portfolio_config(args: argparse.Namespace) -> PortfolioConfig:
+    return PortfolioConfig(
+        weights=args.weights,
+        rebalance_bars=args.rebalance_bars or None,
+        rebalance_tolerance=args.rebalance_tolerance,
+        warmup_bars=args.warmup_bars,
+    )
+
+
+async def run_portfolio_cli(
+    args: argparse.Namespace,
+    orchestrator_factory: Callable[[], ComputingOrchestrator] = ComputingOrchestrator,
+):
+    """Run a portfolio backtest through the CPU pipeline and save its report."""
+    snapshots = {}
+    for path in args.snapshots:
+        snapshot = load_snapshot(path)
+        asset = snapshot.metadata.ticker.upper()
+        if asset in snapshots:
+            raise ValueError(f"Two snapshots are for {asset}.")
+        snapshots[asset] = snapshot
+    strategy_config = _strategy_config(args)
+    portfolio_config = _portfolio_config(args)
+    backtest_config = _backtest_config(args)
+    _validate_timeout(args.timeout)
+
+    orchestrator = orchestrator_factory()
+    service = BacktestService(orchestrator)
+
+    try:
+        task = await service.submit_portfolio_snapshots(
+            snapshots,
+            strategy_config,
+            portfolio_config=portfolio_config,
+            backtest_config=backtest_config,
+            metadata=_task_metadata(args),
+        )
+        result = await _wait_with_resource_hint(
+            orchestrator,
+            [task.task_id],
+            service.wait_for_portfolio_result(
+                task.task_id,
+                timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+            ),
+        )
+        path = save_portfolio_report(
+            args.report,
+            snapshots=snapshots,
+            result=result,
+            strategy_config=strategy_config,
+            portfolio_config=portfolio_config,
+            backtest_config=backtest_config,
+        )
+        return path, result
+    finally:
+        await orchestrator.shutdown()
+
+
+def format_portfolio(result) -> str:
+    """A plain-text table of the portfolio and its always-invested benchmark."""
+    lines = [
+        f"{len(result.assets)} assets, {result.start.date()} to "
+        f"{result.end.date()} ({result.bars} bars)",
+        f"{'portfolio':16s} {'return %':>9s} {'p.a. %':>7s} {'max DD %':>9s} "
+        f"{'sharpe':>7s} {'exposure %':>11s} {'fills':>6s}",
+    ]
+    for name, run in (("strategy", result.strategy), ("always_invested", result.benchmark)):
+        lines.append(
+            f"{name:16s} {run.total_return_pct:9.2f} {run.annual_return_pct:7.2f} "
+            f"{run.max_drawdown_pct:9.2f} {run.sharpe_ratio:7.2f} "
+            f"{run.average_exposure_pct:11.1f} {len(run.fills):6d}"
+        )
+    return "\n".join(lines)
+
+
 def build_capture_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backtesting.cli capture",
@@ -843,6 +1007,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             compare_parser.error(str(exc))
         print(format_comparison(results))
         print(f"Comparison completed. Verified report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == PORTFOLIO_COMMAND:
+        portfolio_parser = build_portfolio_parser()
+        portfolio_args = portfolio_parser.parse_args(arguments[1:])
+        try:
+            report_path, result = asyncio.run(run_portfolio_cli(portfolio_args))
+        except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
+            portfolio_parser.error(str(exc))
+        print(format_portfolio(result))
+        print(f"Portfolio backtest completed. Verified report: {report_path}")
         return 0
 
     if arguments and arguments[0] == STRATEGIES_COMMAND:

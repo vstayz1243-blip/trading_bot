@@ -20,6 +20,7 @@ from backtesting.optimization import (
     OptimizationConfig,
     OptimizationResult,
 )
+from backtesting.portfolio import PortfolioConfig, PortfolioResult, PortfolioRun
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
 from backtesting.strategies import (
     parameter_grid_to_dict,
@@ -39,6 +40,7 @@ REPORT_SCHEMA_VERSION = 1
 OPTIMIZATION_REPORT_TYPE = "strategy_optimization"
 WALK_FORWARD_REPORT_TYPE = "walk_forward_optimization"
 COMPARISON_REPORT_TYPE = "strategy_comparison"
+PORTFOLIO_REPORT_TYPE = "portfolio_backtest"
 
 
 class BacktestReportError(ValueError):
@@ -341,6 +343,102 @@ def load_strategy_comparison_report(path: str | Path) -> dict[str, Any]:
     return payload
 
 
+def save_portfolio_report(
+    path: str | Path,
+    *,
+    snapshots: Mapping[str, HistoricalDataSnapshot],
+    result: PortfolioResult,
+    strategy_config: AnyStrategyConfig,
+    portfolio_config: PortfolioConfig,
+    backtest_config: BacktestConfig,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a portfolio backtest with its always-invested benchmark."""
+    if not isinstance(result, PortfolioResult):
+        raise TypeError("result must be a PortfolioResult.")
+    if set(snapshots) != set(result.assets):
+        raise ValueError("snapshots must name exactly the portfolio's assets.")
+    for snapshot in snapshots.values():
+        if not isinstance(snapshot, HistoricalDataSnapshot):
+            raise TypeError("snapshots must map to HistoricalDataSnapshot.")
+    spec_for_config(strategy_config)
+    if not isinstance(portfolio_config, PortfolioConfig):
+        raise TypeError("portfolio_config must be a PortfolioConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": PORTFOLIO_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "snapshots": {
+            asset: _snapshot_to_dict(snapshots[asset]) for asset in result.assets
+        },
+        "strategy_config": _strategy_config_to_dict(strategy_config),
+        "portfolio_config": {
+            "weights": dict(result.weights),
+            "rebalance_bars": portfolio_config.rebalance_bars,
+            "rebalance_tolerance": portfolio_config.rebalance_tolerance,
+            "warmup_bars": result.warmup_bars,
+        },
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "start": result.start.isoformat(),
+        "end": result.end.isoformat(),
+        "bars": result.bars,
+        "excess_return_pct": result.excess_return_pct,
+        "strategy": _portfolio_run_to_dict(result.strategy),
+        "benchmark_always_invested": _portfolio_run_to_dict(result.benchmark),
+    }
+    document = {
+        **payload,
+        "checksum_sha256": _checksum(payload),
+    }
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_portfolio_report(path: str | Path) -> dict[str, Any]:
+    """Load a portfolio report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Portfolio report")
+    if payload.get("report_type") != PORTFOLIO_REPORT_TYPE:
+        raise BacktestReportError(
+            "Portfolio report has an unexpected report type."
+        )
+    return payload
+
+
+def _portfolio_run_to_dict(run: PortfolioRun) -> dict[str, Any]:
+    return {
+        "initial_capital": run.initial_capital,
+        "final_capital": run.final_capital,
+        "total_return_pct": run.total_return_pct,
+        "annual_return_pct": run.annual_return_pct,
+        "max_drawdown_pct": run.max_drawdown_pct,
+        "sharpe_ratio": run.sharpe_ratio,
+        "average_exposure_pct": run.average_exposure_pct,
+        "fees_paid": run.fees_paid,
+        "fill_count": len(run.fills),
+        "final_quantities": dict(run.final_quantities),
+        "fills": [
+            {
+                "timestamp": fill.timestamp.isoformat(),
+                "asset": fill.asset,
+                "side": fill.side,
+                "quantity": fill.quantity,
+                "price": fill.price,
+                "fee": fill.fee,
+                "reason": fill.reason,
+            }
+            for fill in run.fills
+        ],
+        "equity_curve": list(run.equity_curve),
+        "exposure_curve": list(run.exposure_curve),
+    }
+
+
 def _latest_config(result: WalkForwardResult) -> dict[str, Any] | None:
     selected = [w.best_config for w in result.windows if w.best_config is not None]
     return _strategy_config_to_dict(selected[-1]) if selected else None
@@ -358,6 +456,7 @@ def load_report(path: str | Path) -> dict[str, Any]:
         OPTIMIZATION_REPORT_TYPE,
         WALK_FORWARD_REPORT_TYPE,
         COMPARISON_REPORT_TYPE,
+        PORTFOLIO_REPORT_TYPE,
     ):
         raise BacktestReportError(f"Unknown report type {report_type!r}.")
     return payload
@@ -376,13 +475,14 @@ def strategy_config_from_report(
       window ("latest", what a re-optimization today would most likely
       pick) or the one chosen most often ("most_common");
     - comparison report: the latest configuration of ``strategy``, or of the
-      top-ranked strategy when ``strategy`` is None.
+      top-ranked strategy when ``strategy`` is None;
+    - portfolio report: the configuration applied to every asset.
     """
     if selection not in REPORT_SELECTIONS:
         raise ValueError(f"selection must be one of {list(REPORT_SELECTIONS)}.")
 
     report_type = report.get("report_type")
-    if report_type is None:
+    if report_type is None or report_type == PORTFOLIO_REPORT_TYPE:
         data = report.get("strategy_config")
     elif report_type == OPTIMIZATION_REPORT_TYPE:
         data = report.get("best_config")

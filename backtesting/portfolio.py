@@ -1,0 +1,392 @@
+"""Long-only portfolio backtest of one strategy across several assets.
+
+All assets share one cash account. Every asset has a target weight of the
+portfolio equity (equal weights by default). While an asset's strategy
+signal is "invested", the asset is held at its target weight; otherwise its
+share of the capital stays in cash and earns ``cash_rate``. The uninvested
+share is not redistributed to other assets.
+
+Execution follows the single-asset engine: the signal of a bar is executed
+at the next bar's open, buys pay slippage and fees, sells receive the open
+minus slippage and fees, and every bar is marked at its estimated
+liquidation value (close minus slippage and the exit fee). On each
+rebalancing bar, held positions are traded back to their target weight;
+between rebalancing bars they drift with prices. Sells are executed before
+buys, and if buys need more cash than is available they are scaled down
+proportionally, so the account never borrows.
+
+The bars of all assets are aligned to the timestamps they have in common, so
+an asset can only be traded on bars where every asset has a price. The
+indicators of each asset are computed causally on its aligned bars, and the
+first ``warmup_bars`` aligned bars only feed them.
+
+The benchmark is the same portfolio with every asset always invested,
+rebalanced on the same schedule and with the same costs, so the difference
+between the two is the effect of the signals alone.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from backtesting.metrics import (
+    calculate_max_drawdown,
+    calculate_sharpe_ratio,
+    calculate_total_return,
+)
+from backtesting.models import AnyStrategyConfig, BacktestConfig, OHLCVBar
+from backtesting.strategies import create_strategy
+
+MAX_PORTFOLIO_ASSETS = 50
+FILL_SIDES = frozenset({"BUY", "SELL"})
+FILL_REASONS = frozenset({"signal", "rebalance"})
+# Trades smaller than this notional are skipped as rounding noise.
+MIN_TRADE_NOTIONAL = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioConfig:
+    """How capital is split across the assets and when it is rebalanced.
+
+    ``weights`` maps each asset to its target share of the equity; ``None``
+    gives every asset ``1 / N``. The weights may sum to less than 1, the
+    remainder stays in cash. ``rebalance_bars`` is the number of bars
+    between rebalancing (``None`` never rebalances held positions).
+    ``rebalance_tolerance`` skips rebalancing trades smaller than that share
+    of the equity. ``warmup_bars`` defaults to the strategy's lookback.
+    """
+
+    weights: Mapping[str, float] | None = None
+    rebalance_bars: int | None = 21
+    rebalance_tolerance: float = 0.0
+    warmup_bars: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.weights is not None:
+            if not isinstance(self.weights, Mapping) or not self.weights:
+                raise ValueError("weights must be a non-empty mapping or None.")
+            for asset, weight in self.weights.items():
+                if not isinstance(asset, str) or not asset.strip():
+                    raise ValueError("weights must be keyed by asset names.")
+                if (
+                    isinstance(weight, bool)
+                    or not isinstance(weight, (int, float))
+                    or not 0 < weight <= 1
+                ):
+                    raise ValueError(
+                        f"weight of {asset} must be in (0, 1]."
+                    )
+            if sum(self.weights.values()) > 1 + 1e-9:
+                raise ValueError("weights must not sum to more than 1.")
+            object.__setattr__(self, "weights", dict(self.weights))
+
+        if self.rebalance_bars is not None and (
+            isinstance(self.rebalance_bars, bool)
+            or not isinstance(self.rebalance_bars, int)
+            or self.rebalance_bars < 1
+        ):
+            raise ValueError("rebalance_bars must be a positive integer or None.")
+
+        if (
+            isinstance(self.rebalance_tolerance, bool)
+            or not isinstance(self.rebalance_tolerance, (int, float))
+            or not 0 <= self.rebalance_tolerance < 1
+        ):
+            raise ValueError("rebalance_tolerance must be in [0, 1).")
+
+        if self.warmup_bars is not None and (
+            isinstance(self.warmup_bars, bool)
+            or not isinstance(self.warmup_bars, int)
+            or self.warmup_bars < 0
+        ):
+            raise ValueError("warmup_bars must be a non-negative integer or None.")
+
+    def target_weights(self, assets: Sequence[str]) -> dict[str, float]:
+        if self.weights is None:
+            return {asset: 1.0 / len(assets) for asset in assets}
+        if set(self.weights) != set(assets):
+            raise ValueError("weights must name exactly the portfolio's assets.")
+        return {asset: float(self.weights[asset]) for asset in assets}
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioFill:
+    timestamp: datetime
+    asset: str
+    side: str
+    quantity: float
+    price: float
+    fee: float
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.side not in FILL_SIDES:
+            raise ValueError(f"side must be one of {sorted(FILL_SIDES)}.")
+        if self.reason not in FILL_REASONS:
+            raise ValueError(f"reason must be one of {sorted(FILL_REASONS)}.")
+        if self.quantity <= 0 or self.price <= 0 or self.fee < 0:
+            raise ValueError("Fill quantity and price must be positive.")
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioRun:
+    """One simulated portfolio: the strategy or its always-invested benchmark."""
+
+    initial_capital: float
+    final_capital: float
+    total_return_pct: float
+    annual_return_pct: float
+    max_drawdown_pct: float
+    sharpe_ratio: float
+    average_exposure_pct: float
+    fees_paid: float
+    fills: tuple[PortfolioFill, ...] = field(default_factory=tuple)
+    equity_curve: tuple[float, ...] = field(default_factory=tuple)
+    exposure_curve: tuple[float, ...] = field(default_factory=tuple)
+    final_quantities: Mapping[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioResult:
+    assets: tuple[str, ...]
+    weights: Mapping[str, float]
+    start: datetime
+    end: datetime
+    bars: int
+    warmup_bars: int
+    strategy: PortfolioRun
+    benchmark: PortfolioRun
+
+    @property
+    def excess_return_pct(self) -> float:
+        """Strategy return minus the always-invested benchmark, in points."""
+        return self.strategy.total_return_pct - self.benchmark.total_return_pct
+
+
+def align_bars(
+    assets: Mapping[str, Sequence[OHLCVBar]],
+) -> tuple[tuple[datetime, ...], dict[str, tuple[OHLCVBar, ...]]]:
+    """Keep only the timestamps that every asset has, in time order."""
+    if not isinstance(assets, Mapping) or not assets:
+        raise ValueError("At least one asset is required.")
+    if len(assets) > MAX_PORTFOLIO_ASSETS:
+        raise ValueError(f"At most {MAX_PORTFOLIO_ASSETS} assets are supported.")
+
+    by_time: dict[str, dict[datetime, OHLCVBar]] = {}
+    for asset, bars in assets.items():
+        if not isinstance(asset, str) or not asset.strip():
+            raise ValueError("Asset names must be non-empty strings.")
+        if not bars or not all(isinstance(bar, OHLCVBar) for bar in bars):
+            raise ValueError(f"{asset} needs a non-empty sequence of OHLCVBar.")
+        indexed = {bar.timestamp: bar for bar in bars}
+        if len(indexed) != len(bars):
+            raise ValueError(f"{asset} contains duplicate timestamps.")
+        by_time[asset] = indexed
+
+    common = set.intersection(*(set(indexed) for indexed in by_time.values()))
+    timestamps = tuple(sorted(common))
+    if len(timestamps) < 2:
+        raise ValueError("The assets share fewer than two timestamps.")
+
+    return timestamps, {
+        asset: tuple(indexed[timestamp] for timestamp in timestamps)
+        for asset, indexed in by_time.items()
+    }
+
+
+def run_portfolio_backtest(
+    assets: Mapping[str, Sequence[OHLCVBar]],
+    strategy_config: AnyStrategyConfig,
+    portfolio_config: PortfolioConfig | None = None,
+    backtest_config: BacktestConfig | None = None,
+) -> PortfolioResult:
+    """Backtest ``strategy_config`` on every asset with one shared account."""
+    portfolio_config = portfolio_config or PortfolioConfig()
+    backtest_config = backtest_config or BacktestConfig()
+    if not isinstance(portfolio_config, PortfolioConfig):
+        raise TypeError("portfolio_config must be a PortfolioConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+    if backtest_config.stop_loss_pct is not None:
+        raise ValueError("Portfolio backtests do not support stop_loss_pct yet.")
+
+    strategy = create_strategy(strategy_config)
+    timestamps, aligned = align_bars(assets)
+    names = tuple(aligned)
+    weights = portfolio_config.target_weights(names)
+
+    warmup_bars = portfolio_config.warmup_bars
+    if warmup_bars is None:
+        warmup_bars = strategy_config.lookback_bars
+    if warmup_bars >= len(timestamps) - 1:
+        raise ValueError("warmup_bars leaves fewer than two bars to trade.")
+
+    invested = {
+        asset: _invested_states(
+            strategy.generate_signals(strategy.calculate_indicators(list(bars)))
+        )
+        for asset, bars in aligned.items()
+    }
+    always = {asset: [True] * len(timestamps) for asset in names}
+
+    common = dict(
+        timestamps=timestamps,
+        aligned=aligned,
+        weights=weights,
+        warmup_bars=warmup_bars,
+        portfolio_config=portfolio_config,
+        backtest_config=backtest_config,
+    )
+    return PortfolioResult(
+        assets=names,
+        weights=weights,
+        start=timestamps[warmup_bars],
+        end=timestamps[-1],
+        bars=len(timestamps) - warmup_bars,
+        warmup_bars=warmup_bars,
+        strategy=_simulate(invested=invested, **common),
+        benchmark=_simulate(invested=always, **common),
+    )
+
+
+def _invested_states(signals) -> list[bool]:
+    """Turn BUY/SELL/HOLD signals into the desired holding state per bar."""
+    states: list[bool] = []
+    state = False
+    for signal in signals:
+        if signal == "BUY":
+            state = True
+        elif signal == "SELL":
+            state = False
+        states.append(state)
+    return states
+
+
+def _simulate(
+    *,
+    timestamps: tuple[datetime, ...],
+    aligned: Mapping[str, tuple[OHLCVBar, ...]],
+    weights: Mapping[str, float],
+    invested: Mapping[str, Sequence[bool]],
+    warmup_bars: int,
+    portfolio_config: PortfolioConfig,
+    backtest_config: BacktestConfig,
+) -> PortfolioRun:
+    fee_rate = backtest_config.fee_rate
+    slippage_rate = backtest_config.slippage_rate
+    max_order = backtest_config.max_order_value
+    max_position = backtest_config.max_position_value
+    rebalance_bars = portfolio_config.rebalance_bars
+    tolerance = portfolio_config.rebalance_tolerance
+
+    initial_capital = float(backtest_config.initial_capital)
+    cash = initial_capital
+    quantities = {asset: 0.0 for asset in aligned}
+    fills: list[PortfolioFill] = []
+    fees_paid = 0.0
+    equity_curve: list[float] = []
+    exposure_curve: list[float] = []
+
+    def liquidation(asset: str, price: float) -> float:
+        return quantities[asset] * price * (1.0 - slippage_rate) * (1.0 - fee_rate)
+
+    for index in range(warmup_bars, len(timestamps)):
+        timestamp = timestamps[index]
+        if index > 0 and cash > 0:
+            cash *= backtest_config.cash_growth(timestamps[index - 1], timestamp)
+
+        opens = {asset: bars[index].open for asset, bars in aligned.items()}
+        equity_open = cash + sum(liquidation(a, opens[a]) for a in aligned)
+        rebalance_day = (
+            rebalance_bars is not None
+            and (index - warmup_bars) % rebalance_bars == 0
+        )
+
+        sells: list[tuple[str, float, str]] = []
+        buys: list[tuple[str, float, str]] = []
+        for asset in aligned:
+            # The previous bar's signal is executed at this bar's open.
+            wanted = index > 0 and invested[asset][index - 1]
+            held = quantities[asset] > 0
+            current = quantities[asset] * opens[asset]
+            target = weights[asset] * equity_open if wanted else 0.0
+            if max_position is not None:
+                target = min(target, max_position)
+
+            if not wanted and held:
+                sells.append((asset, quantities[asset], "signal"))
+            elif wanted and not held:
+                buys.append((asset, target, "signal"))
+            elif wanted and held and rebalance_day:
+                difference = target - current
+                if abs(difference) <= tolerance * equity_open:
+                    continue
+                if difference < 0:
+                    sells.append((asset, -difference / opens[asset], "rebalance"))
+                else:
+                    buys.append((asset, difference, "rebalance"))
+
+        for asset, quantity, reason in sells:
+            quantity = min(quantity, quantities[asset])
+            price = opens[asset] * (1.0 - slippage_rate)
+            notional = quantity * price
+            if notional < MIN_TRADE_NOTIONAL:
+                continue
+            fee = notional * fee_rate
+            cash += notional - fee
+            fees_paid += fee
+            quantities[asset] -= quantity
+            if quantities[asset] * opens[asset] < MIN_TRADE_NOTIONAL:
+                quantities[asset] = 0.0
+            fills.append(
+                PortfolioFill(timestamp, asset, "SELL", quantity, price, fee, reason)
+            )
+
+        if max_order is not None:
+            buys = [(a, min(n, max_order), r) for a, n, r in buys]
+        needed = sum(notional * (1.0 + fee_rate) for _, notional, _ in buys)
+        scale = min(1.0, cash / needed) if needed > 0 else 1.0
+        for asset, notional, reason in buys:
+            notional *= scale
+            if notional < MIN_TRADE_NOTIONAL:
+                continue
+            price = opens[asset] * (1.0 + slippage_rate)
+            fee = notional * fee_rate
+            cash = max(cash - notional - fee, 0.0)
+            fees_paid += fee
+            quantity = notional / price
+            quantities[asset] += quantity
+            fills.append(
+                PortfolioFill(timestamp, asset, "BUY", quantity, price, fee, reason)
+            )
+
+        closes = {asset: bars[index].close for asset, bars in aligned.items()}
+        holdings = sum(liquidation(a, closes[a]) for a in aligned)
+        equity = cash + holdings
+        equity_curve.append(equity)
+        exposure_curve.append(holdings / equity if equity > 0 else 0.0)
+
+    final_capital = equity_curve[-1]
+    years = (timestamps[-1] - timestamps[warmup_bars]).total_seconds() / (
+        365.25 * 24 * 3600
+    )
+    growth = final_capital / initial_capital
+    annual = (growth ** (1 / years) - 1) * 100 if years > 0 and growth > 0 else 0.0
+
+    return PortfolioRun(
+        initial_capital=initial_capital,
+        final_capital=final_capital,
+        total_return_pct=calculate_total_return(initial_capital, final_capital),
+        annual_return_pct=annual if math.isfinite(annual) else 0.0,
+        max_drawdown_pct=calculate_max_drawdown(equity_curve),
+        sharpe_ratio=calculate_sharpe_ratio(equity_curve),
+        average_exposure_pct=sum(exposure_curve) / len(exposure_curve) * 100,
+        fees_paid=fees_paid,
+        fills=tuple(fills),
+        equity_curve=tuple(equity_curve),
+        exposure_curve=tuple(exposure_curve),
+        final_quantities=dict(quantities),
+    )

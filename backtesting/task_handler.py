@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from backtesting.engine import BacktestEngine
 from backtesting.models import (
@@ -14,6 +14,11 @@ from backtesting.optimization import (
     OptimizationResult,
     AnyParameterGrid,
     run_grid_search,
+)
+from backtesting.portfolio import (
+    PortfolioConfig,
+    PortfolioResult,
+    run_portfolio_backtest,
 )
 from backtesting.strategies import spec_for_config, spec_for_grid
 from backtesting.walk_forward import (
@@ -124,4 +129,38 @@ def run_walk_forward_task(
         parameter_grid,
         backtest_config=backtest_config,
         walk_forward_config=walk_forward_config,
+    )
+
+
+def run_portfolio_backtest_task(
+    *,
+    assets: Mapping[str, Sequence[OHLCVBar]],
+    strategy_config: AnyStrategyConfig,
+    portfolio_config: PortfolioConfig | None = None,
+    backtest_config: BacktestConfig | None = None,
+) -> PortfolioResult:
+    """Execute a portfolio backtest from a process-safe payload."""
+
+    if not isinstance(assets, Mapping) or not assets:
+        raise ValueError("assets must be a non-empty mapping of bar tuples.")
+    for bars in assets.values():
+        _validate_bars(bars)
+
+    spec_for_config(strategy_config)
+
+    if portfolio_config is not None and not isinstance(
+        portfolio_config, PortfolioConfig
+    ):
+        raise TypeError("portfolio_config must be a PortfolioConfig instance.")
+
+    if backtest_config is not None and not isinstance(
+        backtest_config, BacktestConfig
+    ):
+        raise TypeError("backtest_config must be a BacktestConfig instance.")
+
+    return run_portfolio_backtest(
+        assets,
+        strategy_config,
+        portfolio_config=portfolio_config,
+        backtest_config=backtest_config,
     )
