@@ -43,7 +43,7 @@ from backtesting.optimization import (
     BacktestSummary,
     CandidateScore,
     OptimizationObjective,
-    ParameterGrid,
+    AnyParameterGrid,
     rank_candidates,
     validate_candidate_count,
 )
@@ -203,7 +203,7 @@ def _stability(windows: Sequence[WalkForwardWindow]) -> ParameterStability:
 
 def run_walk_forward(
     bars: Sequence[OHLCVBar],
-    parameter_grid: ParameterGrid,
+    parameter_grid: AnyParameterGrid,
     backtest_config: BacktestConfig | None = None,
     walk_forward_config: WalkForwardConfig | None = None,
 ) -> WalkForwardResult:

@@ -5,23 +5,40 @@ import json
 import os
 import tempfile
 from datetime import datetime, timezone
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from backtesting.models import BacktestConfig, BacktestResult, StrategyConfig
+from backtesting.models import (
+    AnyStrategyConfig,
+    BacktestConfig,
+    BacktestResult,
+)
+from backtesting.grids import AnyParameterGrid
 from backtesting.optimization import (
     BacktestSummary,
     OptimizationConfig,
     OptimizationResult,
-    ParameterGrid,
 )
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
-from backtesting.walk_forward import WalkForwardConfig, WalkForwardResult
+from backtesting.strategies import (
+    parameter_grid_to_dict,
+    spec_for_config,
+    spec_for_grid,
+    strategy_config_from_dict,
+    strategy_config_to_dict,
+)
+from backtesting.walk_forward import (
+    ParameterStability,
+    WalkForwardConfig,
+    WalkForwardResult,
+)
 
 
 REPORT_SCHEMA_VERSION = 1
 OPTIMIZATION_REPORT_TYPE = "strategy_optimization"
 WALK_FORWARD_REPORT_TYPE = "walk_forward_optimization"
+COMPARISON_REPORT_TYPE = "strategy_comparison"
 
 
 class BacktestReportError(ValueError):
@@ -33,7 +50,7 @@ def save_backtest_report(
     *,
     snapshot: HistoricalDataSnapshot,
     result: BacktestResult,
-    strategy_config: StrategyConfig,
+    strategy_config: AnyStrategyConfig,
     backtest_config: BacktestConfig,
     generated_at: datetime | None = None,
 ) -> Path:
@@ -42,8 +59,7 @@ def save_backtest_report(
         raise TypeError("snapshot must be a HistoricalDataSnapshot.")
     if not isinstance(result, BacktestResult):
         raise TypeError("result must be a BacktestResult.")
-    if not isinstance(strategy_config, StrategyConfig):
-        raise TypeError("strategy_config must be a StrategyConfig.")
+    spec_for_config(strategy_config)
     if not isinstance(backtest_config, BacktestConfig):
         raise TypeError("backtest_config must be a BacktestConfig.")
 
@@ -76,7 +92,7 @@ def save_optimization_report(
     *,
     snapshot: HistoricalDataSnapshot,
     result: OptimizationResult,
-    parameter_grid: ParameterGrid,
+    parameter_grid: AnyParameterGrid,
     optimization_config: OptimizationConfig,
     backtest_config: BacktestConfig,
     generated_at: datetime | None = None,
@@ -86,8 +102,7 @@ def save_optimization_report(
         raise TypeError("snapshot must be a HistoricalDataSnapshot.")
     if not isinstance(result, OptimizationResult):
         raise TypeError("result must be an OptimizationResult.")
-    if not isinstance(parameter_grid, ParameterGrid):
-        raise TypeError("parameter_grid must be a ParameterGrid.")
+    spec_for_grid(parameter_grid)
     if not isinstance(optimization_config, OptimizationConfig):
         raise TypeError("optimization_config must be an OptimizationConfig.")
     if not isinstance(backtest_config, BacktestConfig):
@@ -151,7 +166,7 @@ def save_walk_forward_report(
     *,
     snapshot: HistoricalDataSnapshot,
     result: WalkForwardResult,
-    parameter_grid: ParameterGrid,
+    parameter_grid: AnyParameterGrid,
     walk_forward_config: WalkForwardConfig,
     backtest_config: BacktestConfig,
     generated_at: datetime | None = None,
@@ -161,8 +176,7 @@ def save_walk_forward_report(
         raise TypeError("snapshot must be a HistoricalDataSnapshot.")
     if not isinstance(result, WalkForwardResult):
         raise TypeError("result must be a WalkForwardResult.")
-    if not isinstance(parameter_grid, ParameterGrid):
-        raise TypeError("parameter_grid must be a ParameterGrid.")
+    spec_for_grid(parameter_grid)
     if not isinstance(walk_forward_config, WalkForwardConfig):
         raise TypeError("walk_forward_config must be a WalkForwardConfig.")
     if not isinstance(backtest_config, BacktestConfig):
@@ -179,15 +193,7 @@ def save_walk_forward_report(
         "generated_at": generated_at.isoformat(),
         "snapshot": _snapshot_to_dict(snapshot),
         "parameter_grid": _parameter_grid_to_dict(parameter_grid),
-        "walk_forward_config": {
-            "train_bars": walk_forward_config.train_bars,
-            "test_bars": walk_forward_config.test_bars,
-            "anchored": walk_forward_config.anchored,
-            "objective": walk_forward_config.objective.value,
-            "min_train_trades": walk_forward_config.min_train_trades,
-            "max_candidates": walk_forward_config.max_candidates,
-            "max_windows": walk_forward_config.max_windows,
-        },
+        "walk_forward_config": _walk_forward_config_to_dict(walk_forward_config),
         "backtest_config": _backtest_config_to_dict(backtest_config),
         "windows": [
             {
@@ -223,17 +229,7 @@ def save_walk_forward_report(
         "out_of_sample": _summary_to_dict(result.summary),
         "benchmark_buy_and_hold": _summary_to_dict(result.benchmark),
         "excess_return_pct": result.excess_return_pct,
-        "parameter_stability": {
-            "windows": stability.windows,
-            "windows_with_selection": stability.windows_with_selection,
-            "distinct_configs": stability.distinct_configs,
-            "most_common_config": (
-                None
-                if stability.most_common_config is None
-                else _strategy_config_to_dict(stability.most_common_config)
-            ),
-            "most_common_count": stability.most_common_count,
-        },
+        "parameter_stability": _stability_to_dict(stability),
         "equity_curve": list(result.equity_curve),
         "benchmark_equity_curve": list(result.benchmark_equity_curve),
     }
@@ -262,6 +258,167 @@ def load_optimization_report(path: str | Path) -> dict[str, Any]:
             "Optimization report has an unexpected report type."
         )
     return payload
+
+
+def save_strategy_comparison_report(
+    path: str | Path,
+    *,
+    snapshot: HistoricalDataSnapshot,
+    results: Mapping[str, WalkForwardResult],
+    parameter_grids: Mapping[str, AnyParameterGrid],
+    walk_forward_config: WalkForwardConfig,
+    backtest_config: BacktestConfig,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist walk-forward results of several strategies on one snapshot.
+
+    Strategies are ranked by their out-of-sample value of the walk-forward
+    objective, highest first.
+    """
+    if not isinstance(snapshot, HistoricalDataSnapshot):
+        raise TypeError("snapshot must be a HistoricalDataSnapshot.")
+    if not results or set(results) != set(parameter_grids):
+        raise ValueError("results and parameter_grids must name the same strategies.")
+    for name, result in results.items():
+        if not isinstance(result, WalkForwardResult):
+            raise TypeError(f"result for {name} must be a WalkForwardResult.")
+        if spec_for_grid(parameter_grids[name]).name != name:
+            raise ValueError(f"parameter grid for {name} belongs to another strategy.")
+    if not isinstance(walk_forward_config, WalkForwardConfig):
+        raise TypeError("walk_forward_config must be a WalkForwardConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    objective = walk_forward_config.objective
+    ranking = sorted(
+        results,
+        key=lambda name: -results[name].summary.score(objective),
+    )
+    first = next(iter(results.values()))
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": COMPARISON_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "snapshot": _snapshot_to_dict(snapshot),
+        "walk_forward_config": _walk_forward_config_to_dict(walk_forward_config),
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "test_start": first.windows[0].test_start.isoformat(),
+        "test_end": first.windows[-1].test_end.isoformat(),
+        "benchmark_buy_and_hold": _summary_to_dict(first.benchmark),
+        "ranking": ranking,
+        "strategies": {
+            name: {
+                "parameter_grid": _parameter_grid_to_dict(parameter_grids[name]),
+                "out_of_sample": _summary_to_dict(result.summary),
+                "excess_return_pct": result.excess_return_pct,
+                "parameter_stability": _stability_to_dict(result.stability),
+                "latest_config": _latest_config(result),
+                "equity_curve": list(result.equity_curve),
+            }
+            for name, result in results.items()
+        },
+        "benchmark_equity_curve": list(first.benchmark_equity_curve),
+    }
+    document = {
+        **payload,
+        "checksum_sha256": _checksum(payload),
+    }
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_strategy_comparison_report(path: str | Path) -> dict[str, Any]:
+    """Load a comparison report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Comparison report")
+    if payload.get("report_type") != COMPARISON_REPORT_TYPE:
+        raise BacktestReportError(
+            "Comparison report has an unexpected report type."
+        )
+    return payload
+
+
+def _latest_config(result: WalkForwardResult) -> dict[str, Any] | None:
+    selected = [w.best_config for w in result.windows if w.best_config is not None]
+    return _strategy_config_to_dict(selected[-1]) if selected else None
+
+
+REPORT_SELECTIONS = ("latest", "most_common")
+
+
+def load_report(path: str | Path) -> dict[str, Any]:
+    """Load any verified report: backtest, optimization or walk-forward."""
+    payload = _load_verified_report(path, "Report")
+    report_type = payload.get("report_type")
+    if report_type not in (
+        None,
+        OPTIMIZATION_REPORT_TYPE,
+        WALK_FORWARD_REPORT_TYPE,
+        COMPARISON_REPORT_TYPE,
+    ):
+        raise BacktestReportError(f"Unknown report type {report_type!r}.")
+    return payload
+
+
+def strategy_config_from_report(
+    report: dict[str, Any],
+    selection: str = "latest",
+    strategy: str | None = None,
+) -> AnyStrategyConfig:
+    """Return the strategy configuration a verified report recommends.
+
+    - backtest report: the configuration that was backtested;
+    - optimization report: the best configuration;
+    - walk-forward report: the configuration chosen in the most recent
+      window ("latest", what a re-optimization today would most likely
+      pick) or the one chosen most often ("most_common");
+    - comparison report: the latest configuration of ``strategy``, or of the
+      top-ranked strategy when ``strategy`` is None.
+    """
+    if selection not in REPORT_SELECTIONS:
+        raise ValueError(f"selection must be one of {list(REPORT_SELECTIONS)}.")
+
+    report_type = report.get("report_type")
+    if report_type is None:
+        data = report.get("strategy_config")
+    elif report_type == OPTIMIZATION_REPORT_TYPE:
+        data = report.get("best_config")
+    elif report_type == WALK_FORWARD_REPORT_TYPE:
+        if selection == "most_common":
+            data = report.get("parameter_stability", {}).get("most_common_config")
+        else:
+            selected = [
+                window.get("best_config")
+                for window in report.get("windows", [])
+                if window.get("best_config") is not None
+            ]
+            data = selected[-1] if selected else None
+    elif report_type == COMPARISON_REPORT_TYPE:
+        if selection != "latest":
+            raise ValueError("Comparison reports only record the latest selection.")
+        ranking = report.get("ranking") or []
+        name = strategy or (ranking[0] if ranking else None)
+        entry = report.get("strategies", {}).get(name)
+        if entry is None:
+            raise BacktestReportError(f"The report has no strategy {name!r}.")
+        data = entry.get("latest_config")
+    else:
+        raise BacktestReportError(f"Unknown report type {report_type!r}.")
+
+    if data is None:
+        raise BacktestReportError(
+            "The report contains no selected strategy configuration."
+        )
+
+    try:
+        return strategy_config_from_dict(data)
+    except (TypeError, ValueError) as exc:
+        raise BacktestReportError(
+            f"The report's strategy configuration is invalid: {exc}"
+        ) from exc
 
 
 def _load_verified_report(path: str | Path, label: str) -> dict[str, Any]:
@@ -302,13 +459,33 @@ def _snapshot_to_dict(snapshot: HistoricalDataSnapshot) -> dict[str, Any]:
     }
 
 
-def _parameter_grid_to_dict(parameter_grid: ParameterGrid) -> dict[str, Any]:
+def _parameter_grid_to_dict(parameter_grid: AnyParameterGrid) -> dict[str, Any]:
+    return parameter_grid_to_dict(parameter_grid)
+
+
+def _walk_forward_config_to_dict(config: WalkForwardConfig) -> dict[str, Any]:
     return {
-        "sma_fast_periods": list(parameter_grid.sma_fast_periods),
-        "sma_slow_periods": list(parameter_grid.sma_slow_periods),
-        "rsi_periods": list(parameter_grid.rsi_periods),
-        "rsi_entry_levels": list(parameter_grid.rsi_entry_levels),
-        "rsi_exit_levels": list(parameter_grid.rsi_exit_levels),
+        "train_bars": config.train_bars,
+        "test_bars": config.test_bars,
+        "anchored": config.anchored,
+        "objective": config.objective.value,
+        "min_train_trades": config.min_train_trades,
+        "max_candidates": config.max_candidates,
+        "max_windows": config.max_windows,
+    }
+
+
+def _stability_to_dict(stability: ParameterStability) -> dict[str, Any]:
+    return {
+        "windows": stability.windows,
+        "windows_with_selection": stability.windows_with_selection,
+        "distinct_configs": stability.distinct_configs,
+        "most_common_config": (
+            None
+            if stability.most_common_config is None
+            else _strategy_config_to_dict(stability.most_common_config)
+        ),
+        "most_common_count": stability.most_common_count,
     }
 
 
@@ -322,14 +499,10 @@ def _summary_to_dict(summary: BacktestSummary) -> dict[str, Any]:
     }
 
 
-def _strategy_config_to_dict(strategy_config: StrategyConfig) -> dict[str, Any]:
-    return {
-        "sma_fast_period": strategy_config.sma_fast_period,
-        "sma_slow_period": strategy_config.sma_slow_period,
-        "rsi_period": strategy_config.rsi_period,
-        "rsi_entry_level": strategy_config.rsi_entry_level,
-        "rsi_exit_level": strategy_config.rsi_exit_level,
-    }
+def _strategy_config_to_dict(
+    strategy_config: AnyStrategyConfig,
+) -> dict[str, Any]:
+    return strategy_config_to_dict(strategy_config)
 
 
 def _backtest_config_to_dict(backtest_config: BacktestConfig) -> dict[str, Any]:

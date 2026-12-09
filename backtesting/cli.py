@@ -8,14 +8,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
-from backtesting.models import BacktestConfig, OHLCVBar, StrategyConfig
+from backtesting.models import (
+    AnyStrategyConfig,
+    BacktestConfig,
+    OHLCVBar,
+    StrategyConfig,
+    TrendStrategyConfig,
+)
 from backtesting.optimization import (
     OptimizationConfig,
+    AnyParameterGrid,
     OptimizationObjective,
     ParameterGrid,
+    TrendParameterGrid,
 )
 from backtesting.reporting import (
+    REPORT_SELECTIONS,
+    save_strategy_comparison_report,
+    load_report,
     save_backtest_report,
+    strategy_config_from_report,
     save_optimization_report,
     save_walk_forward_report,
 )
@@ -29,6 +41,12 @@ from backtesting.snapshots import (
     save_json_snapshot,
 )
 from backtesting.walk_forward import WalkForwardConfig
+from backtesting.strategies import (
+    DEFAULT_STRATEGY,
+    STRATEGIES,
+    STRATEGY_NAMES,
+)
+from computing.models import TaskStatus
 from computing.orchestrator import ComputingOrchestrator
 
 
@@ -38,6 +56,11 @@ RESULT_WAIT_GRACE_SECONDS = 5.0
 CAPTURE_COMMAND = "capture"
 CAPTURE_SOURCE = "yahoo_finance"
 OPTIMIZE_COMMAND = "optimize"
+STRATEGY_CHOICES = STRATEGY_NAMES
+COMPARE_COMMAND = "compare"
+STRATEGIES_COMMAND = "strategies"
+# Print a hint when a task has not started after this many seconds.
+RESOURCE_WAIT_HINT_SECONDS = 10.0
 WALK_FORWARD_COMMAND = "walk-forward"
 
 
@@ -76,6 +99,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rsi-period", type=int, default=14)
     parser.add_argument("--rsi-entry-level", type=float, default=30.0)
     parser.add_argument("--rsi-exit-level", type=float, default=70.0)
+    parser.add_argument(
+        "--strategy",
+        choices=STRATEGY_CHOICES,
+        default="sma_rsi",
+        help="sma_rsi (default) or the sma_crossover trend follower.",
+    )
+    parser.add_argument("--trend-fast-period", type=int, default=50)
+    parser.add_argument("--trend-slow-period", type=int, default=200)
+    parser.add_argument(
+        "--strategy-from-report",
+        type=Path,
+        help=(
+            "Take the strategy and its parameters from a verified backtest, "
+            "optimization or walk-forward report instead of the options "
+            "above."
+        ),
+    )
+    parser.add_argument(
+        "--report-selection",
+        choices=REPORT_SELECTIONS,
+        default="latest",
+        help=(
+            "For walk-forward reports: the most recent window's choice "
+            "(default) or the most often chosen configuration."
+        ),
+    )
+    parser.add_argument(
+        "--report-strategy",
+        choices=STRATEGY_CHOICES,
+        help=(
+            "For comparison reports: which strategy's configuration to use "
+            "(default: the top-ranked one)."
+        ),
+    )
+    _add_memory_argument(parser)
     _add_risk_arguments(parser)
     parser.add_argument(
         "--timeout",
@@ -98,19 +156,37 @@ def load_snapshot(path: Path):
     raise ValueError("snapshot must use a .json or .csv extension.")
 
 
-async def run_backtest(
+def _strategy_config(
     args: argparse.Namespace,
-    orchestrator_factory: Callable[[], ComputingOrchestrator] = ComputingOrchestrator,
-) -> Path:
-    """Run a verified local snapshot through the CPU backtesting pipeline."""
-    snapshot = load_snapshot(args.snapshot)
-    strategy_config = StrategyConfig(
+) -> AnyStrategyConfig:
+    report_path = getattr(args, "strategy_from_report", None)
+    if report_path is not None:
+        return strategy_config_from_report(
+            load_report(report_path),
+            selection=args.report_selection,
+            strategy=getattr(args, "report_strategy", None),
+        )
+    if getattr(args, "strategy", "sma_rsi") == "sma_crossover":
+        return TrendStrategyConfig(
+            fast_period=args.trend_fast_period,
+            slow_period=args.trend_slow_period,
+        )
+    return StrategyConfig(
         sma_fast_period=args.sma_fast_period,
         sma_slow_period=args.sma_slow_period,
         rsi_period=args.rsi_period,
         rsi_entry_level=args.rsi_entry_level,
         rsi_exit_level=args.rsi_exit_level,
     )
+
+
+async def run_backtest(
+    args: argparse.Namespace,
+    orchestrator_factory: Callable[[], ComputingOrchestrator] = ComputingOrchestrator,
+) -> Path:
+    """Run a verified local snapshot through the CPU backtesting pipeline."""
+    snapshot = load_snapshot(args.snapshot)
+    strategy_config = _strategy_config(args)
     backtest_config = _backtest_config(args)
     _validate_timeout(args.timeout)
 
@@ -122,14 +198,15 @@ async def run_backtest(
             snapshot,
             strategy_config=strategy_config,
             backtest_config=backtest_config,
-            metadata={
-                "requested_by": "backtesting-cli",
-                "timeout_seconds": args.timeout,
-            },
+            metadata=_task_metadata(args),
         )
-        result = await service.wait_for_result(
-            task.task_id,
-            timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+        result = await _wait_with_resource_hint(
+            orchestrator,
+            [task.task_id],
+            service.wait_for_result(
+                task.task_id,
+                timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+            ),
         )
         return save_backtest_report(
             args.report,
@@ -140,6 +217,18 @@ async def run_backtest(
         )
     finally:
         await orchestrator.shutdown()
+
+
+def _add_memory_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--estimated-memory-mb",
+        type=int,
+        help=(
+            "Memory reservation for the CPU task. Defaults to the heavy-task "
+            "budget (HEAVY_CPU_TASK_MEMORY_MB, 2048). Backtests and grid "
+            "searches on daily data typically need well under 256."
+        ),
+    )
 
 
 def _add_risk_arguments(parser: argparse.ArgumentParser) -> None:
@@ -222,7 +311,11 @@ def _validate_timeout(timeout: object) -> None:
         raise ValueError("timeout must be positive and finite.")
 
 
-def _add_grid_arguments(parser: argparse.ArgumentParser, report: str) -> None:
+def _add_grid_arguments(
+    parser: argparse.ArgumentParser,
+    report: str,
+    single_strategy: bool = True,
+) -> None:
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument(
         "--report",
@@ -244,10 +337,31 @@ def _add_grid_arguments(parser: argparse.ArgumentParser, report: str) -> None:
         default=OptimizationObjective.SHARPE_RATIO.value,
     )
     parser.add_argument("--min-train-trades", type=int, default=1)
+    if single_strategy:
+        parser.add_argument(
+            "--strategy",
+            choices=STRATEGY_CHOICES,
+            default=DEFAULT_STRATEGY,
+            help=(
+                "sma_rsi (default, uses the --sma-*/--rsi-* lists) or the "
+                "sma_crossover trend follower (uses --trend-*-periods)."
+            ),
+        )
+    parser.add_argument("--trend-fast-periods", type=_int_list, default=(20, 50))
+    parser.add_argument("--trend-slow-periods", type=_int_list, default=(100, 200))
+    _add_memory_argument(parser)
     _add_risk_arguments(parser)
 
 
-def _parameter_grid(args: argparse.Namespace) -> ParameterGrid:
+def _parameter_grid(
+    args: argparse.Namespace,
+    strategy: str | None = None,
+) -> AnyParameterGrid:
+    if (strategy or args.strategy) == "sma_crossover":
+        return TrendParameterGrid(
+            fast_periods=tuple(args.trend_fast_periods),
+            slow_periods=tuple(args.trend_slow_periods),
+        )
     return ParameterGrid(
         sma_fast_periods=tuple(args.sma_fast_periods),
         sma_slow_periods=tuple(args.sma_slow_periods),
@@ -255,6 +369,57 @@ def _parameter_grid(args: argparse.Namespace) -> ParameterGrid:
         rsi_entry_levels=tuple(args.rsi_entry_levels),
         rsi_exit_levels=tuple(args.rsi_exit_levels),
     )
+
+
+def _task_metadata(args: argparse.Namespace) -> dict[str, object]:
+    metadata: dict[str, object] = {
+        "requested_by": "backtesting-cli",
+        "timeout_seconds": args.timeout,
+    }
+    estimate = getattr(args, "estimated_memory_mb", None)
+    if estimate is not None:
+        if isinstance(estimate, bool) or not isinstance(estimate, int) or estimate < 1:
+            raise ValueError("estimated_memory_mb must be a positive integer.")
+        metadata["estimated_memory_mb"] = estimate
+    return metadata
+
+
+async def _wait_with_resource_hint(
+    orchestrator: ComputingOrchestrator,
+    task_ids: Sequence[object],
+    waiter,
+    hint_after: float = RESOURCE_WAIT_HINT_SECONDS,
+):
+    """Await ``waiter`` and say once if a task is still waiting to start.
+
+    The scheduler only starts a task when the resource limits allow it, for
+    example when enough memory is free for its reservation. Without a hint a
+    blocked run looks like it hangs until its timeout.
+    """
+
+    async def hint() -> None:
+        await asyncio.sleep(hint_after)
+        waiting = [
+            task_id
+            for task_id in task_ids
+            if orchestrator.get_task_status(task_id)
+            in (TaskStatus.PENDING, TaskStatus.QUEUED)
+        ]
+        if waiting:
+            print(
+                f"{len(waiting)} task(s) waiting for free resources (memory or "
+                "CPU limits of the computing core). Free memory, or pass a "
+                "smaller --estimated-memory-mb; the run continues until "
+                "--timeout.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    hint_task = asyncio.create_task(hint())
+    try:
+        return await waiter
+    finally:
+        hint_task.cancel()
 
 
 def build_optimize_parser() -> argparse.ArgumentParser:
@@ -304,14 +469,15 @@ async def run_optimization(
             parameter_grid,
             backtest_config=backtest_config,
             optimization_config=optimization_config,
-            metadata={
-                "requested_by": "backtesting-cli",
-                "timeout_seconds": args.timeout,
-            },
+            metadata=_task_metadata(args),
         )
-        result = await service.wait_for_optimization_result(
-            task.task_id,
-            timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+        result = await _wait_with_resource_hint(
+            orchestrator,
+            [task.task_id],
+            service.wait_for_optimization_result(
+                task.task_id,
+                timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+            ),
         )
         return save_optimization_report(
             args.report,
@@ -336,6 +502,11 @@ def build_walk_forward_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_grid_arguments(parser, "walk-forward")
+    _add_walk_forward_arguments(parser)
+    return parser
+
+
+def _add_walk_forward_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--train-bars",
         type=int,
@@ -362,7 +533,16 @@ def build_walk_forward_parser() -> argparse.ArgumentParser:
             "failed and its worker processes are terminated when exceeded."
         ),
     )
-    return parser
+
+
+def _walk_forward_config(args: argparse.Namespace) -> WalkForwardConfig:
+    return WalkForwardConfig(
+        train_bars=args.train_bars,
+        test_bars=args.test_bars,
+        anchored=args.anchored,
+        objective=OptimizationObjective(args.objective),
+        min_train_trades=args.min_train_trades,
+    )
 
 
 async def run_walk_forward_cli(
@@ -372,13 +552,7 @@ async def run_walk_forward_cli(
     """Run a walk-forward optimization and save a verified report."""
     snapshot = load_snapshot(args.snapshot)
     parameter_grid = _parameter_grid(args)
-    walk_forward_config = WalkForwardConfig(
-        train_bars=args.train_bars,
-        test_bars=args.test_bars,
-        anchored=args.anchored,
-        objective=OptimizationObjective(args.objective),
-        min_train_trades=args.min_train_trades,
-    )
+    walk_forward_config = _walk_forward_config(args)
     backtest_config = _backtest_config(args)
     _validate_timeout(args.timeout)
 
@@ -391,14 +565,15 @@ async def run_walk_forward_cli(
             parameter_grid,
             backtest_config=backtest_config,
             walk_forward_config=walk_forward_config,
-            metadata={
-                "requested_by": "backtesting-cli",
-                "timeout_seconds": args.timeout,
-            },
+            metadata=_task_metadata(args),
         )
-        result = await service.wait_for_walk_forward_result(
-            task.task_id,
-            timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+        result = await _wait_with_resource_hint(
+            orchestrator,
+            [task.task_id],
+            service.wait_for_walk_forward_result(
+                task.task_id,
+                timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+            ),
         )
         return save_walk_forward_report(
             args.report,
@@ -410,6 +585,132 @@ async def run_walk_forward_cli(
         )
     finally:
         await orchestrator.shutdown()
+
+
+def _strategy_list(value: str) -> tuple[str, ...]:
+    names = tuple(item.strip() for item in value.split(",") if item.strip())
+    if not names:
+        raise argparse.ArgumentTypeError("expected at least one strategy name")
+    for name in names:
+        if name not in STRATEGIES:
+            raise argparse.ArgumentTypeError(
+                f"unknown strategy {name!r}; choose from {', '.join(STRATEGIES)}"
+            )
+    if len(set(names)) != len(names):
+        raise argparse.ArgumentTypeError("strategy names must be unique")
+    return names
+
+
+def build_compare_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli compare",
+        description=(
+            "Walk-forward several strategies on the same verified snapshot, "
+            "with identical windows, costs and limits, and compare their "
+            "out-of-sample results with each other and with buy-and-hold."
+        ),
+    )
+    _add_grid_arguments(parser, "strategy comparison", single_strategy=False)
+    parser.add_argument(
+        "--strategies",
+        type=_strategy_list,
+        default=STRATEGY_NAMES,
+        help=f"Comma-separated strategies (default: {','.join(STRATEGY_NAMES)}).",
+    )
+    _add_walk_forward_arguments(parser)
+    return parser
+
+
+async def run_comparison(
+    args: argparse.Namespace,
+    orchestrator_factory: Callable[[], ComputingOrchestrator] = ComputingOrchestrator,
+):
+    """Walk-forward each strategy and save a verified comparison report."""
+    snapshot = load_snapshot(args.snapshot)
+    grids = {name: _parameter_grid(args, name) for name in args.strategies}
+    walk_forward_config = _walk_forward_config(args)
+    backtest_config = _backtest_config(args)
+    _validate_timeout(args.timeout)
+    metadata = _task_metadata(args)
+
+    orchestrator = orchestrator_factory()
+    service = BacktestService(orchestrator)
+
+    try:
+        tasks = {
+            name: await service.submit_snapshot_walk_forward(
+                snapshot,
+                grid,
+                backtest_config=backtest_config,
+                walk_forward_config=walk_forward_config,
+                metadata={**metadata, "strategy": name},
+            )
+            for name, grid in grids.items()
+        }
+
+        async def collect():
+            return {
+                name: await service.wait_for_walk_forward_result(
+                    task.task_id,
+                    timeout=args.timeout + RESULT_WAIT_GRACE_SECONDS,
+                )
+                for name, task in tasks.items()
+            }
+
+        results = await _wait_with_resource_hint(
+            orchestrator,
+            [task.task_id for task in tasks.values()],
+            collect(),
+        )
+        path = save_strategy_comparison_report(
+            args.report,
+            snapshot=snapshot,
+            results=results,
+            parameter_grids=grids,
+            walk_forward_config=walk_forward_config,
+            backtest_config=backtest_config,
+        )
+        return path, results
+    finally:
+        await orchestrator.shutdown()
+
+
+def format_comparison(results) -> str:
+    """A plain-text table of out-of-sample results per strategy."""
+    lines = [
+        f"{'strategy':<16}{'return %':>10}{'max DD %':>10}{'sharpe':>8}"
+        f"{'trades':>8}{'configs':>9}"
+    ]
+    benchmark = None
+    for name, result in results.items():
+        summary = result.summary
+        benchmark = result.benchmark
+        lines.append(
+            f"{name:<16}{summary.total_return_pct:>10.2f}"
+            f"{summary.max_drawdown_pct:>10.2f}{summary.sharpe_ratio:>8.2f}"
+            f"{summary.total_trades:>8}{result.stability.distinct_configs:>9}"
+        )
+    if benchmark is not None:
+        lines.append(
+            f"{'buy_and_hold':<16}{benchmark.total_return_pct:>10.2f}"
+            f"{benchmark.max_drawdown_pct:>10.2f}{benchmark.sharpe_ratio:>8.2f}"
+            f"{'-':>8}{'-':>9}"
+        )
+    return "\n".join(lines)
+
+
+def format_strategies() -> str:
+    lines = []
+    for spec in STRATEGIES.values():
+        default = spec.config_type()
+        parameters = ", ".join(
+            f"{name}={getattr(default, name)}"
+            for name in default.__dataclass_fields__
+        )
+        marker = " (default)" if spec.name == DEFAULT_STRATEGY else ""
+        lines.append(f"{spec.name}{marker}: {spec.description}")
+        lines.append(f"  defaults: {parameters}")
+    return "\n".join(lines)
 
 
 def build_capture_parser() -> argparse.ArgumentParser:
@@ -521,6 +822,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
             walk_forward_parser.error(str(exc))
         print(f"Walk-forward completed. Verified report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == COMPARE_COMMAND:
+        compare_parser = build_compare_parser()
+        compare_args = compare_parser.parse_args(arguments[1:])
+        try:
+            report_path, results = asyncio.run(run_comparison(compare_args))
+        except (OSError, TimeoutError, ValueError, TypeError, RuntimeError) as exc:
+            compare_parser.error(str(exc))
+        print(format_comparison(results))
+        print(f"Comparison completed. Verified report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == STRATEGIES_COMMAND:
+        print(format_strategies())
         return 0
 
     parser = build_parser()
