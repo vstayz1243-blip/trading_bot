@@ -153,10 +153,31 @@ code: do not commit it.
 Some exchange listings (e.g. Xetra) contain broken rows such as an open of 0
 or a High below the close. `--repair-ohlc` drops rows with missing or
 non-positive prices, moves a High/Low that lies at most 1 % inside the candle
-body onto it, and drops rows with larger errors. The snapshot's `source` then
-records the counts, e.g. `yahoo_finance (repaired: 15 bars dropped, 1
-high/low clamped)`. Without the flag such data is rejected. Capture after
-the market has closed: during trading hours the last bar is incomplete.
+body onto it, and drops rows with larger errors. It also drops isolated
+one-bar spikes: a close more than 5 % away from both neighbours while those
+agree within 2 % (Yahoo's `EURUSD=X` has five such ticks in 2008). The
+snapshot's `source` then records the counts, e.g. `yahoo_finance (repaired:
+15 bars dropped, 1 high/low clamped)`. Without the flag such data is
+rejected. Capture after the market has closed: during trading hours the last
+bar is incomplete.
+
+To test USD-priced ETFs from a euro investor's view, convert them with an FX
+snapshot:
+
+```bash
+.venv/bin/python -m backtesting.cli capture --ticker EURUSD=X \
+  --start 2003-01-01 --end 2026-12-10 --repair-ohlc \
+  --out data/backtests/fx/eurusd-1d.json
+.venv/bin/python -m backtesting.cli convert-currency \
+  --snapshot data/backtests/long/spy-1d.json \
+  --fx-snapshot data/backtests/fx/eurusd-1d.json --currency EUR \
+  --out data/backtests/eur/spy-eur-1d.json
+```
+
+Every price is divided by the FX close of the same date, or of the latest
+earlier date when the FX series has a gap; `--operation multiply` multiplies
+instead. Bars before the first FX bar are dropped. The result is named e.g.
+`SPY-EUR`, and its `source` records the FX snapshot's ticker and checksum.
 
 For a complete offline run from a snapshot to a verified report, use:
 

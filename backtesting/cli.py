@@ -68,6 +68,7 @@ RESOURCE_WAIT_HINT_SECONDS = 10.0
 WALK_FORWARD_COMMAND = "walk-forward"
 PORTFOLIO_COMMAND = "portfolio"
 SIGNALS_COMMAND = "signals"
+CONVERT_COMMAND = "convert-currency"
 
 
 class HistoricalDataProvider(Protocol):
@@ -1116,6 +1117,54 @@ def format_signals(report) -> str:
     return "\n".join(lines)
 
 
+def build_convert_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli convert-currency",
+        description=(
+            "Convert a price snapshot into another currency with an FX "
+            "snapshot, using the FX close of the same date or the latest "
+            "earlier one."
+        ),
+    )
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument(
+        "--fx-snapshot",
+        type=Path,
+        required=True,
+        help="FX rate snapshot, e.g. EURUSD=X (USD per EUR).",
+    )
+    parser.add_argument("--currency", required=True, help="Target currency, e.g. EUR.")
+    parser.add_argument(
+        "--operation",
+        choices=("divide", "multiply"),
+        default="divide",
+        help=(
+            "divide: price / rate (USD prices with EURUSD give EUR); "
+            "multiply: price * rate."
+        ),
+    )
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--overwrite", action="store_true")
+    return parser
+
+
+def convert_currency_cli(args: argparse.Namespace) -> Path:
+    """Write ``args.snapshot`` converted with ``args.fx_snapshot``."""
+    from backtesting.currency import convert_snapshot
+
+    if args.out.suffix.lower() != ".json":
+        raise ValueError("out must use a .json extension.")
+    if args.out.exists() and not args.overwrite:
+        raise ValueError(f"{args.out} already exists; pass --overwrite to replace it.")
+    converted = convert_snapshot(
+        load_snapshot(args.snapshot),
+        load_snapshot(args.fx_snapshot),
+        args.currency,
+        args.operation,
+    )
+    return save_json_snapshot(converted, args.out)
+
+
 def build_capture_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backtesting.cli capture",
@@ -1150,7 +1199,8 @@ def build_capture_parser() -> argparse.ArgumentParser:
         help=(
             "Drop bars with missing or non-positive prices and move a High/Low "
             "up to 1%% inside the candle body onto it (larger errors drop the "
-            "bar). The snapshot's source records the repairs."
+            "bar), and drop isolated one-bar spikes of more than 5%% that "
+            "revert on the next bar. The snapshot's source records the repairs."
         ),
     )
     return parser
@@ -1190,11 +1240,13 @@ def capture_snapshot(
     captured_at = (now or (lambda: datetime.now(timezone.utc)))()
     source = CAPTURE_SOURCE
     repairs = getattr(provider, "last_repairs", None) if fetch_options else None
-    if repairs and (repairs["dropped"] or repairs["clamped"]):
+    if repairs and any(repairs.values()):
         # Record in the provenance that the data is not the raw download.
         source = (
             f"{CAPTURE_SOURCE} (repaired: {repairs['dropped']} bars dropped, "
-            f"{repairs['clamped']} high/low clamped)"
+            f"{repairs['clamped']} high/low clamped"
+            + (f", {repairs['spikes']} spikes dropped" if repairs.get("spikes") else "")
+            + ")"
         )
 
     snapshot = HistoricalDataSnapshot(
@@ -1279,6 +1331,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_signals(report))
         if report_path is not None:
             print(f"Verified signal report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == CONVERT_COMMAND:
+        convert_parser = build_convert_parser()
+        convert_args = convert_parser.parse_args(arguments[1:])
+        try:
+            converted_path = convert_currency_cli(convert_args)
+        except (OSError, ValueError, TypeError) as exc:
+            convert_parser.error(str(exc))
+        print(f"Converted snapshot: {converted_path}")
         return 0
 
     if arguments and arguments[0] == STRATEGIES_COMMAND:

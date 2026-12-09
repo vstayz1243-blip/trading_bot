@@ -16,35 +16,62 @@ Stand: 2026-12-09, nach dem Merge von PR #3 (`9d07708` auf `main`).
   UCITS-Daten fehlt.
 - **Stops:** Ein 5-%-Stop verschlechtert jedes getestete Portfolio.
 
+## Zeitplan
+
+**Nacht 2026-12-09:** Stage 1 und Stage 2 umsetzen, testen und auswerten;
+alles bleibt uncommittet auf `claude/roadmap-next-stages`.
+
+**2026-12-10:** Review der Änderungen und Ergebnisse, dann Commit und Push
+nach Freigabe. Danach Stage 3. Am Ende entscheiden, ob Stage 4 sich lohnt.
+
 ## Vorbereitung
 
-- [ ] Neuen Branch von `main` anlegen. Der Branch
+- [x] Neuen Branch von `main` anlegen (`claude/roadmap-next-stages`). Der Branch
   `claude/next-stage-during-tests-87c77c` hat durch den Rebase-Merge andere
   Commit-SHAs als `main` und taugt nicht mehr als Basis.
-- [ ] CI-Lauf auf `main` für `9d07708` prüfen.
+- [x] CI-Lauf auf `main` für `9d07708` prüfen (grün).
 
 ## Stage 1: Aufräumen (klein)
 
-- [ ] Eingecheckte `__pycache__`/`.pyc`-Dateien aus Git entfernen
-  (zum Beispiel `services/strategy/__pycache__/`) und in `.gitignore`
-  aufnehmen. Sie ändern sich bei jedem Testlauf.
+- [x] Die eingecheckte Datei
+  `services/strategy/__pycache__/__init__.cpython-314.pyc` aus Git
+  entfernen. `.gitignore` schließt `.pyc` bereits aus; die Datei war vorher
+  eingecheckt worden und änderte sich bei jedem Testlauf.
 
-## Stage 2: US-ETFs in Euro umrechnen (empfohlen als Nächstes)
+## Stage 2: US-ETFs in Euro umrechnen (erledigt, uncommittet)
 
 **Ziel:** Das Portfolio aus Sicht eines Euro-Anlegers über 2007–2026
 testen, Finanzkrise inklusive.
 
-- [ ] EUR/USD-Kurs als Snapshot laden (Yahoo `EURUSD=X`).
-- [ ] Funktion „Snapshot × Wechselkurs = Euro-Snapshot“: kein Blick in die
-  Zukunft, an Tagen ohne Wechselkurs gilt der letzte bekannte Kurs. Die
-  Herkunft wird im Snapshot festgehalten.
-- [ ] Tests: konstanter Kurs ändert nur das Preisniveau, Lücken und
-  Feiertage, keine Zukunftsdaten.
-- [ ] Auswertung: 50/200 gegen „immer investiert“ in EUR, 2007–2026, mit
-  Signalen aus USD- und aus EUR-Kursen.
+- [x] EUR/USD-Kurs als Snapshot laden (Yahoo `EURUSD=X`). Yahoo hat 2008
+  fünf falsche Einzeltage mit Sprüngen bis 17 %; `--repair-ohlc` entfernt
+  solche isolierten Ausreißer jetzt und hält das im Snapshot fest.
+- [x] `convert-currency`: Snapshot ÷ Wechselkurs = Euro-Snapshot. Kurs vom
+  selben Tag oder dem letzten davor, nie ein späterer; Herkunft und
+  Prüfsumme des FX-Snapshots stehen im Snapshot.
+- [x] Tests: Feiertagslücken, konstanter Kurs lässt Renditen gleich,
+  Hin- und Rückrechnung, Balken vor dem ersten Kurs, CLI.
+- [x] Auswertung 10/2005–11/2026 (sechs US-ETFs in EUR, 1 % Zins auf Cash):
 
-**Frage, die beantwortet werden soll:** Lohnt sich die Absicherung in Euro
-über einen vollen Zyklus?
+| Variante | p. a. | max. DD | Sharpe | 2008 | Covid | 2022 |
+|---|---:|---:|---:|---:|---:|---:|
+| 50/200, Signale aus EUR-Kursen | 6,9 % | 20 % | 0,69 | +3 % | −16 % | +7 % |
+| 50/200, Signale aus USD-Kursen | 6,7 % | 18 % | 0,67 | −6 % | −14 % | +9 % |
+| immer investiert (EUR) | 8,7 % | 29 % | 0,61 | −28 % | −24 % | +1 % |
+| 50/200 in USD (Vergleich) | 6,6 % | 18 % | 0,71 | −3 % | −14 % | +3 % |
+| immer investiert (USD) | 8,3 % | 41 % | 0,62 | −35 % | −25 % | −14 % |
+
+**Antwort:** Über den vollen Zyklus ja, als Versicherung: In Euro senkt
+50/200 den Drawdown von 29 auf 18–20 % und hebt den Sharpe-Wert leicht
+(0,67–0,69 gegen 0,61), kostet aber rund 2 Prozentpunkte Rendite pro Jahr.
+Das gilt für alle vier geprüften SMA-Paare und in allen drei Teilzeiträumen
+(2005–11, 2012–18, 2019–26). Der Euro dämpft „immer investiert“ deutlich
+(Drawdown 29 statt 41 %), weil der Dollar in Krisen steigt.
+
+**Offen:** Der schwächere Befund mit echten UCITS-Produkten ab 2011 kommt
+eher von anderen Indizes (Europa statt EAFE, Euro- statt US-Anleihen,
+Europa-Energie) als von der Währung. Ob USD- oder EUR-Signale besser sind,
+ist nicht zu unterscheiden.
 
 ## Stage 3: Ist der Unterschied echt oder Zufall?
 

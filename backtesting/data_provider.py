@@ -21,11 +21,16 @@ class YahooFinanceDataProvider:
     # With repair=True, High/Low may be moved onto the candle body by at most
     # this share of the close; larger inconsistencies drop the bar.
     MAX_REPAIR_PCT = 0.01
+    # With repair=True, a close that jumps more than SPIKE_PCT away from both
+    # neighbouring closes, while those agree within SPIKE_REVERT_PCT, is an
+    # isolated bad tick (e.g. Yahoo's EURUSD=X in 2008) and its bar is dropped.
+    SPIKE_PCT = 0.05
+    SPIKE_REVERT_PCT = 0.02
 
     def __init__(self) -> None:
-        # Counts of the last fetch's repairs: bars dropped and bars whose
-        # High/Low were moved onto the candle body.
-        self.last_repairs = {"dropped": 0, "clamped": 0}
+        # Counts of the last fetch's repairs: bars dropped, bars whose
+        # High/Low were moved onto the candle body, and dropped spikes.
+        self.last_repairs = {"dropped": 0, "clamped": 0, "spikes": 0}
 
     def fetch(
         self,
@@ -41,10 +46,11 @@ class YahooFinanceDataProvider:
         Without ``repair`` any missing or inconsistent value is an error.
         With it, rows with missing or non-positive prices are dropped, and a
         High/Low up to ``MAX_REPAIR_PCT`` inside the candle body is moved
-        onto it; rows with larger inconsistencies are dropped. The counts
-        are kept in ``last_repairs``.
+        onto it; rows with larger inconsistencies are dropped, and so are
+        isolated one-bar spikes (see ``SPIKE_PCT``). The counts are kept in
+        ``last_repairs``.
         """
-        self.last_repairs = {"dropped": 0, "clamped": 0}
+        self.last_repairs = {"dropped": 0, "clamped": 0, "spikes": 0}
         if not isinstance(ticker, str) or not ticker.strip():
             raise ValueError("Ticker must not be empty.")
 
@@ -144,10 +150,30 @@ class YahooFinanceDataProvider:
                 )
             )
 
+        if repair:
+            bars = self._drop_spikes(bars)
+
         if not bars:
             raise ValueError(f"No valid historical bars returned for {ticker}.")
 
         return bars
+
+    def _drop_spikes(self, bars: list[OHLCVBar]) -> list[OHLCVBar]:
+        kept = bars[:1]
+        for index in range(1, len(bars) - 1):
+            # Compare with the last kept bar so a spike cannot hide the next.
+            before, bar, after = kept[-1].close, bars[index].close, bars[index + 1].close
+            if (
+                abs(bar / before - 1) > self.SPIKE_PCT
+                and abs(bar / after - 1) > self.SPIKE_PCT
+                and abs(after / before - 1) <= self.SPIKE_REVERT_PCT
+            ):
+                self.last_repairs["spikes"] += 1
+                continue
+            kept.append(bars[index])
+        if len(bars) > 1:
+            kept.append(bars[-1])
+        return kept
 
     def _repair_candle(self, values: dict[str, float]) -> dict[str, float] | None:
         body_high = max(values["Open"], values["Close"])
