@@ -513,6 +513,7 @@ def _backtest_config_to_dict(backtest_config: BacktestConfig) -> dict[str, Any]:
         "max_order_value": backtest_config.max_order_value,
         "max_position_value": backtest_config.max_position_value,
         "stop_loss_pct": backtest_config.stop_loss_pct,
+        "cash_rate": backtest_config.cash_rate,
     }
 
 

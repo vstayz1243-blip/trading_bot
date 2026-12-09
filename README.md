@@ -267,6 +267,16 @@ limits from `config.risk_limits.RISK_LIMITS` without changing them:
 
 Reports record the limits and each trade's exit reason.
 
+#### Interest on cash
+
+Uninvested cash earns nothing by default, which understates strategies that
+spend long periods out of the market. `cash_rate` (`--cash-rate`, e.g.
+`0.015` for 1.5 % p.a.) compounds cash over the calendar time between bars,
+in backtests, walk-forward windows and the buy-and-hold benchmark alike. It
+is a constant rate, an approximation of money-market yields that in reality
+varied between about 0 % and 5 %. The Sharpe ratio is computed without a
+risk-free rate, so interest also raises the Sharpe ratio of cash periods.
+
 ### Strategy optimization
 
 `backtesting.optimization` runs a grid search over `StrategyConfig`

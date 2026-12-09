@@ -19,8 +19,9 @@ still open at the end of a window is handed to the next window and kept
 until that window's strategy exits it, as a continuously running bot would;
 it is not sold and rebought at the boundary. Until then it is marked at its
 estimated liquidation value (close minus slippage and the exit fee). A
-window without an eligible candidate stays in cash: a position handed to it
-is valued at that liquidation value and treated as sold.
+window without an eligible candidate stays in cash, earning ``cash_rate``: a
+position handed to it is valued at that liquidation value and treated as
+sold.
 """
 
 from __future__ import annotations
@@ -263,7 +264,13 @@ def run_walk_forward(
             carried_position = test_result.open_position
         else:
             carried_position = None
-            equity_curve.extend([capital] * len(test))
+            # Idle windows hold cash, which earns cash_rate from the previous
+            # window's last close on.
+            previous = bars[window.test_start - 1] if window.test_start else test[0]
+            for bar in test:
+                capital *= backtest_config.cash_growth(previous.timestamp, bar.timestamp)
+                equity_curve.append(capital)
+                previous = bar
 
         windows.append(
             WalkForwardWindow(

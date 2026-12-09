@@ -27,7 +27,8 @@ def run_buy_and_hold(
     entry pays slippage and fees, and every bar is marked at its estimated
     liquidation value (close minus slippage and the exit fee). Order and
     position limits cap the invested amount as in the engine; the rest stays
-    cash. The passive benchmark never uses a stop-loss.
+    cash and earns ``cash_rate``. The passive benchmark never uses a
+    stop-loss.
     """
     if not bars:
         raise ValueError("At least one OHLCV bar is required.")
@@ -48,7 +49,16 @@ def run_buy_and_hold(
     def liquidation_value(bar: OHLCVBar) -> float:
         return quantity * bar.close * (1.0 - slippage_rate) * (1.0 - fee_rate)
 
-    equity_curve = tuple(cash + liquidation_value(bar) for bar in bars)
+    # Cash left beside a capped position earns the configured interest.
+    cash_values = [cash]
+    for previous, bar in zip(bars, bars[1:]):
+        cash_values.append(
+            cash_values[-1] * config.cash_growth(previous.timestamp, bar.timestamp)
+        )
+    equity_curve = tuple(
+        cash_value + liquidation_value(bar)
+        for cash_value, bar in zip(cash_values, bars)
+    )
     final_value = liquidation_value(bars[-1])
 
     return BacktestResult(
