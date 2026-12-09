@@ -242,7 +242,7 @@ def test_grid_search_and_walk_forward_rank_trend_candidates():
     )
     assert len(walk_forward.windows) == 5
     # The trend follower is invested out of sample. Positions still open at
-    # a window's end are valued at liquidation value, not counted as trades.
+    # a window's end are handed to the next window, not counted as trades.
     assert walk_forward.summary.total_return_pct != 0.0
     assert any(
         w.test_result is not None and w.test_result.open_position is not None
@@ -450,3 +450,69 @@ def test_training_warmup_scores_long_periods_on_the_whole_segment():
     assert TrendStrategyConfig(50, 200).lookback_bars == 200
     assert StrategyConfig(5, 20, 14).lookback_bars == 20
     assert StrategyConfig(5, 10, 14).lookback_bars == 15
+
+
+# --- carrying positions across runs ---------------------------------------
+
+
+@pytest.mark.parametrize("stop_loss_pct", [None, 0.05])
+def test_chained_runs_match_one_continuous_run(stop_loss_pct):
+    bars = trending_bars()
+    config = TrendStrategyConfig(10, 40)
+    backtest_config = BacktestConfig(stop_loss_pct=stop_loss_pct)
+    split = 230
+
+    continuous = BacktestEngine(config, backtest_config).run(bars, warmup_bars=100)
+    first = BacktestEngine(config, backtest_config).run(bars[:split], warmup_bars=100)
+    assert first.open_position is not None
+    second = BacktestEngine(
+        config, BacktestConfig(initial_capital=first.final_capital, stop_loss_pct=stop_loss_pct)
+    ).run(bars[:], warmup_bars=split, initial_position=first.open_position)
+
+    assert first.equity_curve + second.equity_curve == pytest.approx(
+        continuous.equity_curve
+    )
+    assert second.final_capital == pytest.approx(continuous.final_capital)
+    chained_trades = first.trades + second.trades
+    assert [t.entry_time for t in chained_trades] == [
+        t.entry_time for t in continuous.trades
+    ]
+    assert [t.pnl for t in chained_trades] == pytest.approx(
+        [t.pnl for t in continuous.trades]
+    )
+
+
+def test_initial_position_is_validated():
+    bars = trending_bars()
+    first = BacktestEngine(TrendStrategyConfig(10, 40)).run(bars[:230], warmup_bars=100)
+    assert first.open_position is not None
+    too_small = BacktestConfig(initial_capital=first.open_position.liquidation_value / 2)
+
+    with pytest.raises(ValueError, match="liquidation value"):
+        BacktestEngine(TrendStrategyConfig(10, 40), too_small).run(
+            bars, warmup_bars=230, initial_position=first.open_position
+        )
+    with pytest.raises(TypeError, match="OpenPosition"):
+        BacktestEngine(TrendStrategyConfig(10, 40)).run(
+            bars, warmup_bars=230, initial_position="position"
+        )
+
+
+def test_walk_forward_holds_positions_across_window_boundaries():
+    bars = trending_bars(600)
+    grid = TrendParameterGrid(fast_periods=(10,), slow_periods=(40,))
+    wf_config = WalkForwardConfig(train_bars=150, test_bars=50)
+
+    result = run_walk_forward(bars, grid, walk_forward_config=wf_config)
+    first_test = result.windows[0].test_start
+    start = next(i for i, b in enumerate(bars) if b.timestamp == first_test)
+    continuous = BacktestEngine(TrendStrategyConfig(10, 40)).run(
+        bars[: start + len(result.equity_curve)], warmup_bars=start
+    )
+
+    # With one candidate selected in every window, chaining the windows is
+    # the same as running the strategy without interruption: no sale and
+    # re-entry, and therefore no extra fees, at the window boundaries.
+    assert all(w.best_config is not None for w in result.windows)
+    assert result.equity_curve == pytest.approx(continuous.equity_curve)
+    assert result.summary.total_trades == continuous.total_trades

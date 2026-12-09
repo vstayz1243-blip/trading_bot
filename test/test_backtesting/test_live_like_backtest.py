@@ -341,8 +341,10 @@ def test_walk_forward_applies_limits_in_every_window():
 
     traded = [w for w in result.windows if w.test_result and w.test_result.trades]
     assert traded
+    carried = None
     for window, bounds in zip(result.windows, build_windows(len(bars), wf_config)):
         if window.test_result is None:
+            carried = None
             continue
         expected = BacktestEngine(
             window.best_config,
@@ -354,7 +356,9 @@ def test_walk_forward_applies_limits_in_every_window():
         ).run(
             bars[bounds.train_start:bounds.test_end],
             warmup_bars=bounds.test_start - bounds.train_start,
+            initial_position=carried,
         )
         assert window.test_result == expected
+        carried = expected.open_position
         for trade in window.test_result.trades:
             assert trade.quantity * trade.entry_price <= 500.0 + 1e-6

@@ -194,9 +194,8 @@ strategy name. On the command line, pass `--strategy sma_crossover` with
 `--trend-fast-period` / `--trend-slow-period` (backtest) or
 `--trend-fast-periods` / `--trend-slow-periods` (optimize, walk-forward).
 
-In walk-forward results, a position still open at a window's end is valued
-at liquidation value and re-entered in the next window if the trend holds;
-only closed trades count towards `total_trades`.
+In walk-forward results, a position still open at a window's end is held
+into the next window; only closed trades count towards `total_trades`.
 
 #### Comparing strategies
 
@@ -339,15 +338,17 @@ of rolling.
 
 The test windows are chained into one out-of-sample equity curve; each
 window starts with the previous window's ending capital. A position still
-open at a window's end is valued at its liquidation value (close minus
-slippage and exit fee) and carried forward as cash. Windows without an
-eligible candidate stay in cash. Each test backtest is warmed up with its
+open at a window's end is handed to the next window
+(`BacktestEngine.run(..., initial_position=result.open_position)`) and kept
+until that window's strategy exits it, so the boundary costs no extra fees
+or slippage; with a single candidate the chained result equals one
+uninterrupted backtest. Until it is closed, the position is marked at its
+liquidation value (close minus slippage and exit fee). Windows without an
+eligible candidate stay in cash; a position handed to such a window is
+valued at its liquidation value and treated as sold. Each test backtest is warmed up with its
 window's training bars (see above), and each training segment with up to
 `lookback_bars` (the grid's longest indicator) of the bars before it, so long
-indicators are scored on the whole training segment. Closing and reopening a
-position at every window boundary costs fees and slippage that a
-continuously running bot would not pay; shorter `test_bars` make this drag
-larger. The result also reports:
+indicators are scored on the whole training segment. The result also reports:
 
 - a **buy-and-hold benchmark** over the same out-of-sample range, with the
   same fees and slippage (`excess_return_pct` is the difference in points);

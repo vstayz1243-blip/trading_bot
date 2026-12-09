@@ -18,6 +18,7 @@ from backtesting.models import (
     BacktestResult,
     OHLCVBar,
     OpenPosition,
+    OpenPosition,
     StrategyConfig,
     Trade,
 )
@@ -51,6 +52,7 @@ class BacktestEngine:
         self,
         bars: list[OHLCVBar],
         warmup_bars: int = 0,
+        initial_position: OpenPosition | None = None,
     ) -> BacktestResult:
         """Run the backtest.
 
@@ -59,6 +61,14 @@ class BacktestEngine:
         metrics. The signal of the last warm-up bar is executed at the open
         of the first trading bar, as a live bot would act on the previous
         candle. Indicators stay causal, so warm-up bars never see later data.
+
+        ``initial_position`` continues a position held at the end of an
+        earlier run (its ``open_position``), so a chained run does not sell
+        and rebuy it. ``initial_capital`` is then the total starting equity:
+        the position's ``liquidation_value`` plus the cash left beside it.
+        The strategy's signals decide from the first trading bar on whether
+        to keep it, and the configured stop-loss applies from its entry
+        price.
         """
         if not bars:
             raise ValueError("At least one OHLCV bar is required.")
@@ -77,13 +87,39 @@ class BacktestEngine:
 
         cash = float(self.backtest_config.initial_capital)
         position: _Position | None = None
+        stop_loss_pct = self.backtest_config.stop_loss_pct
+
+        if initial_position is not None:
+            if not isinstance(initial_position, OpenPosition):
+                raise TypeError("initial_position must be an OpenPosition.")
+
+            cash -= initial_position.liquidation_value
+            tolerance = 1e-9 * max(initial_position.liquidation_value, 1.0)
+            if cash < -tolerance:
+                raise ValueError(
+                    "initial_capital must cover the initial position's "
+                    "liquidation value."
+                )
+            cash = max(cash, 0.0)
+            entry_notional = initial_position.quantity * initial_position.entry_price
+            position = _Position(
+                entry_time=initial_position.entry_time,
+                entry_price=initial_position.entry_price,
+                quantity=initial_position.quantity,
+                entry_fee=initial_position.entry_fee,
+                entry_notional=entry_notional,
+                stop_price=(
+                    initial_position.entry_price * (1.0 - stop_loss_pct)
+                    if stop_loss_pct is not None
+                    else None
+                ),
+            )
         trades: list[Trade] = []
         equity_curve: list[float] = []
 
         fee_rate = self.backtest_config.fee_rate
         slippage_rate = self.backtest_config.slippage_rate
         max_entry_notional = self.backtest_config.max_entry_notional
-        stop_loss_pct = self.backtest_config.stop_loss_pct
 
         def close_position(
             open_position: _Position,

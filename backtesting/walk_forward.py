@@ -15,9 +15,12 @@ candidate is scored on the full training segment.
 
 The test segments are chained into one out-of-sample equity curve: each
 window starts with the capital the previous window ended with. A position
-still open at the end of a window is valued at its estimated liquidation
-value (close minus slippage and the exit fee), which is carried forward as
-cash. Windows without an eligible candidate stay in cash.
+still open at the end of a window is handed to the next window and kept
+until that window's strategy exits it, as a continuously running bot would;
+it is not sold and rebought at the boundary. Until then it is marked at its
+estimated liquidation value (close minus slippage and the exit fee). A
+window without an eligible candidate stays in cash: a position handed to it
+is valued at that liquidation value and treated as sold.
 """
 
 from __future__ import annotations
@@ -218,6 +221,7 @@ def run_walk_forward(
     lookback = max(candidate.lookback_bars for candidate in candidates)
 
     capital = float(backtest_config.initial_capital)
+    carried_position = None
     equity_curve: list[float] = []
     all_trades = []
     windows: list[WalkForwardWindow] = []
@@ -248,11 +252,17 @@ def run_walk_forward(
             test_result = BacktestEngine(
                 strategy_config=best_candidate.strategy_config,
                 backtest_config=replace(backtest_config, initial_capital=capital),
-            ).run(list(test_with_warmup), warmup_bars=warmup_bars)
+            ).run(
+                list(test_with_warmup),
+                warmup_bars=warmup_bars,
+                initial_position=carried_position,
+            )
             equity_curve.extend(test_result.equity_curve)
             all_trades.extend(test_result.trades)
             capital = test_result.final_capital
+            carried_position = test_result.open_position
         else:
+            carried_position = None
             equity_curve.extend([capital] * len(test))
 
         windows.append(
