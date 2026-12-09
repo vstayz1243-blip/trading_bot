@@ -18,9 +18,11 @@ from backtesting.optimization import (
     AnyParameterGrid,
     validate_candidate_count,
 )
+from backtesting.portfolio import PortfolioConfig, PortfolioResult
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
 from backtesting.task_handler import (
     run_backtest_task,
+    run_portfolio_backtest_task,
     run_strategy_optimization_task,
     run_walk_forward_task,
 )
@@ -57,6 +59,10 @@ class BacktestService:
         self._computing.register_cpu_handler(
             TaskType.WALK_FORWARD_OPTIMIZATION,
             run_walk_forward_task,
+        )
+        self._computing.register_cpu_handler(
+            TaskType.PORTFOLIO_ANALYSIS,
+            run_portfolio_backtest_task,
         )
 
     async def submit(
@@ -207,6 +213,60 @@ class BacktestService:
             walk_forward_config=walk_forward_config,
             priority=priority,
             metadata=_snapshot_task_metadata(snapshot, metadata),
+        )
+
+    async def submit_portfolio_snapshots(
+        self,
+        snapshots: Mapping[str, HistoricalDataSnapshot],
+        strategy_config: AnyStrategyConfig,
+        portfolio_config: PortfolioConfig | None = None,
+        backtest_config: BacktestConfig | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Task:
+        """Submit a portfolio backtest over several verified snapshots."""
+        if not isinstance(snapshots, Mapping) or not snapshots:
+            raise ValueError("snapshots must be a non-empty mapping.")
+        for snapshot in snapshots.values():
+            if not isinstance(snapshot, HistoricalDataSnapshot):
+                raise TypeError("snapshots must map to HistoricalDataSnapshot.")
+
+        task_metadata = dict(metadata or {})
+        if "historical_snapshots" in task_metadata:
+            raise ValueError("historical_snapshots is reserved task metadata.")
+        task_metadata["historical_snapshots"] = {
+            asset: snapshot_checksum(snapshot)
+            for asset, snapshot in snapshots.items()
+        }
+
+        payload = {
+            "assets": {
+                asset: tuple(snapshot.bars) for asset, snapshot in snapshots.items()
+            },
+            "strategy_config": strategy_config,
+            "portfolio_config": portfolio_config,
+            "backtest_config": backtest_config,
+        }
+        return await self._computing.submit_task(
+            TaskType.PORTFOLIO_ANALYSIS,
+            payload=payload,
+            priority=priority,
+            metadata=task_metadata,
+        )
+
+    async def wait_for_portfolio_result(
+        self,
+        task_id: UUID | str,
+        poll_interval: float = 0.05,
+        timeout: float | None = None,
+    ) -> PortfolioResult:
+        """Wait for a submitted portfolio backtest and return its result."""
+        return await self._wait_for(
+            task_id,
+            PortfolioResult,
+            TaskType.PORTFOLIO_ANALYSIS,
+            poll_interval,
+            timeout,
         )
 
     async def cancel(self, task_id: UUID | str) -> bool:

@@ -380,6 +380,40 @@ its dates, chosen configuration, training and test metrics, plus both
 equity curves. In Python, use `BacktestService.submit_snapshot_walk_forward`
 and `wait_for_walk_forward_result`. `--timeout` defaults to 1,800 seconds.
 
+### Portfolio backtests
+
+`backtesting.portfolio.run_portfolio_backtest` applies one strategy to
+several assets with a shared cash account. Each asset has a target weight
+of the equity (equal by default, `--weights SPY=0.4,TLT=0.3` otherwise; the
+rest of 1 stays cash). While an asset's signal is invested it is held at its
+target weight; otherwise its share stays in cash, earning `cash_rate`, and
+is not redistributed. Held positions are traded back to their weights every
+`--rebalance-bars` bars (default 21, `0` never), skipping trades below
+`--rebalance-tolerance` of the equity.
+
+Execution matches the single-asset engine: signals fill at the next open
+with slippage and fees, bars are marked at liquidation value, sells run
+before buys and buys are scaled down rather than borrowing. Bars are aligned
+to the timestamps all assets share, and the first `--warmup-bars` (default:
+the strategy's `lookback_bars`) only feed the indicators. Order and position
+limits apply per asset; stop-losses are not supported yet. A one-asset
+portfolio with weight 1 and no rebalancing reproduces `BacktestEngine` and
+`run_buy_and_hold` exactly.
+
+The benchmark is the same portfolio always invested, with the same weights,
+rebalancing and costs, so the difference is the effect of the signals:
+
+```bash
+.venv/bin/python -m backtesting.cli portfolio \
+  --snapshots data/backtests/spy-1d.json,data/backtests/tlt-1d.json,data/backtests/gld-1d.json \
+  --report reports/portfolio.json \
+  --strategy sma_crossover --cash-rate 0.015
+```
+
+The command runs as a `PORTFOLIO_ANALYSIS` CPU task and writes a verified
+`portfolio_backtest` report with both runs' metrics, fills, equity and
+exposure curves; `--strategy-from-report` accepts it as well.
+
 ## Requirements
 
 - Python 3.14 (the development version currently in use)
