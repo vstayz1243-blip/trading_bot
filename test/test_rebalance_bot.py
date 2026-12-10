@@ -172,6 +172,34 @@ def test_main_defaults_to_the_rebalancing_bot():
     assert build_parser().parse_args(["--mode", "llm"]).mode == "llm"
 
 
+def test_llm_mode_warns_that_it_is_experimental(monkeypatch, caplog):
+    import asyncio
+    import logging
+    import sys
+    import types
+
+    import main
+
+    started = []
+
+    class FakeTradingBot:
+        def __init__(self, **kwargs):
+            started.append(kwargs["ticker"])
+
+        async def run(self):
+            return None
+
+    fake = types.ModuleType("bot.trading_bot")
+    fake.TradingBot = FakeTradingBot
+    monkeypatch.setitem(sys.modules, "bot.trading_bot", fake)
+
+    with caplog.at_level(logging.WARNING, logger="main"):
+        asyncio.run(main.main(["--mode", "llm", "--ticker", "X_EQ"]))
+
+    assert started == ["X_EQ"]
+    assert "Experimenteller Modus" in caplog.text
+
+
 def test_buys_shrink_to_the_cash_that_limited_sales_free():
     # The plan sells 2,000 of A to buy 900 each of B and C, with no cash.
     plan = plan_with(
