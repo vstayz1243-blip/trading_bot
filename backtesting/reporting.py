@@ -555,6 +555,7 @@ def save_rebalance_report(
             ),
             "allowance_used": holdings.allowance_used,
             "loss_pot": holdings.loss_pot,
+            "taxed_income": holdings.taxed_income,
             "lots": {
                 asset: [
                     {

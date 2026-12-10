@@ -54,6 +54,8 @@ class AssetSummary:
     deviation: float
     # Deviation in percentage points per run; None where a run lacks the asset.
     deviations_pp: tuple[float | None, ...]
+    # False when the latest run no longer contains the asset.
+    in_latest: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "deviations_pp", tuple(self.deviations_pp))
@@ -96,7 +98,11 @@ class RebalanceSummary:
     def outside_band(self) -> tuple[AssetSummary, ...]:
         if self.band is None:
             return ()
-        return tuple(asset for asset in self.assets if abs(asset.deviation) > self.band)
+        return tuple(
+            asset
+            for asset in self.assets
+            if asset.in_latest and abs(asset.deviation) > self.band
+        )
 
     @property
     def stale_runs(self) -> tuple[RunSummary, ...]:
@@ -186,6 +192,7 @@ def summarize_reports(
                     None if row is None else float(row["deviation"]) * 100
                     for row in per_run
                 ),
+                in_latest=asset in latest_rows,
             )
         )
 

@@ -1596,6 +1596,16 @@ def run_bootstrap_cli(args: argparse.Namespace):
     from backtesting.reporting import load_portfolio_report, save_bootstrap_report
 
     source = load_portfolio_report(args.portfolio_report)
+    if any(
+        (source.get(run) or {}).get("contributed", 0.0)
+        for run in ("strategy", "benchmark_always_invested")
+    ):
+        raise ValueError(
+            "The portfolio report has savings plan contributions; its equity "
+            "curves contain the deposits, so a bootstrap of their returns "
+            "would count deposits as gains. Compare the money-weighted returns "
+            "instead."
+        )
     config = BootstrapConfig(
         samples=args.samples,
         block_bars=args.block_bars,

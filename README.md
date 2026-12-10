@@ -535,6 +535,7 @@ JSON file:
   "last_rebalance": "2025-12-15",
   "allowance_used": 0,
   "loss_pot": 0,
+  "taxed_income": 0,
   "lots": {
     "SPY-EUR": [{"quantity": 30, "unit_cost": 380.0, "bought": "2023-03-01"}]
   }

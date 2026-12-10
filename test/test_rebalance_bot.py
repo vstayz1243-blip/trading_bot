@@ -14,7 +14,7 @@ from config.risk_limits import RiskLimits
 LIMITS = RiskLimits(max_order_value=500.0, max_position_value=1000.0)
 
 
-def plan_with(orders, values=None):
+def plan_with(orders, values=None, cash=0.0):
     values = values or {}
     rows = tuple(
         AssetRow(asset, 0.0, 10.0, value, 0.0, 0.5, 0.0, 0.0)
@@ -23,7 +23,7 @@ def plan_with(orders, values=None):
     return RebalancePlan(
         as_of=datetime(2026, 12, 9),
         equity=10_000.0,
-        cash=0.0,
+        cash=cash,
         due=True,
         reason="Due",
         rule=RebalanceRule(),
@@ -83,7 +83,7 @@ def write_portfolio(tmp_path):
 
 
 def test_run_once_writes_a_dry_run_journal_and_sends_nothing(tmp_path):
-    plan = plan_with([order("BUY", "A", 2000.0)], values={"A": 0.0, "B": 0.0})
+    plan = plan_with([order("BUY", "A", 2000.0)], values={"A": 0.0, "B": 0.0}, cash=2000.0)
     seen = []
 
     def fake_refresh(portfolio):
@@ -170,3 +170,28 @@ def test_main_defaults_to_the_rebalancing_bot():
     args = build_parser().parse_args([])
     assert (args.mode, args.portfolio, args.run_at) == ("rebalance", "portfolio.json", time(22, 30))
     assert build_parser().parse_args(["--mode", "llm"]).mode == "llm"
+
+
+def test_buys_shrink_to_the_cash_that_limited_sales_free():
+    # The plan sells 2,000 of A to buy 900 each of B and C, with no cash.
+    plan = plan_with(
+        [order("SELL", "A", 2000.0), order("BUY", "B", 450.0), order("BUY", "C", 450.0)],
+        values={"A": 5000.0, "B": 0.0, "C": 0.0},
+    )
+
+    sell, buy_b, buy_c = apply_risk_limits(plan, LIMITS)
+
+    assert sell.notional == pytest.approx(500.0)
+    assert buy_b.status == buy_c.status == "LIMITED"
+    assert "cash after limited sales" in buy_b.reason
+    assert buy_b.notional + buy_c.notional <= 500.0 + 1e-9
+    assert buy_b.notional == pytest.approx(250.0, abs=1e-4)
+
+
+def test_ok_quantities_are_rounded_to_the_precision():
+    plan = plan_with([order("BUY", "A", 100.0, price=3.0)], values={"A": 0.0}, cash=1000.0)
+
+    (checked,) = apply_risk_limits(plan, RiskLimits(quantity_precision=2))
+
+    assert checked.status == "OK"
+    assert checked.quantity == 33.33

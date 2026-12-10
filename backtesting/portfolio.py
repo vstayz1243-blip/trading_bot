@@ -480,10 +480,15 @@ def _simulate(
     rebalance_sells = portfolio_config.rebalance_sells
     cash_flows: list[tuple[datetime, float]] = [(timestamps[warmup_bars], initial_capital)]
 
-    # Price at the start of the current calendar year, for the Vorabpauschale.
-    year_start = {
-        asset: bars[max(warmup_bars - 1, 0)].close for asset, bars in aligned.items()
-    }
+    # Price at the start of the current calendar year, for the Vorabpauschale:
+    # the last close of the previous year if the data has one, else the
+    # first available close (an approximation for the first year only).
+    first_year = timestamps[warmup_bars].year
+    start_index = max(
+        (i for i in range(warmup_bars) if timestamps[i].year < first_year),
+        default=0,
+    )
+    year_start = {asset: bars[start_index].close for asset, bars in aligned.items()}
 
     def liquidation(asset: str, price: float) -> float:
         return quantities[asset] * price * (1.0 - slippage_rate) * (1.0 - fee_rate)

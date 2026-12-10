@@ -228,3 +228,36 @@ def test_module_does_not_import_broker_or_execution_code():
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module.split(".")[0])
     assert modules <= {"__future__", "collections", "dataclasses", "datetime", "json", "pathlib", "typing", "backtesting"}
+
+
+def test_assets_dropped_from_the_portfolio_do_not_raise_band_warnings(tmp_path):
+    # Monday: three assets, C far below its target. Wednesday: only A and B.
+    day = date(2026, 12, 7)
+    last = datetime(day.year, day.month, day.day)
+    assets = {"A": bars(last, 100.0), "B": bars(last, 50.0), "C": bars(last, 10.0)}
+    weights = {"A": 0.4, "B": 0.3, "C": 0.3}
+    held = Holdings(cash=0.0, lots={"A": [Lot(70.0, 80.0)], "B": [Lot(60.0, 50.0)]})
+    now = datetime(day.year, day.month, day.day, 23, tzinfo=timezone.utc)
+    plan = build_rebalance_plan(assets, held, weights, RebalanceRule(), NO_COSTS, now=now)
+    snapshots = {
+        asset: HistoricalDataSnapshot(
+            metadata=HistoricalDataMetadata(
+                ticker=asset, interval="1d", source="local-fixture",
+                captured_at=now, prices_adjusted=True,
+            ),
+            bars=asset_bars,
+        )
+        for asset, asset_bars in assets.items()
+    }
+    save_rebalance_report(
+        tmp_path / f"rebalance-{day.isoformat()}.json", snapshots=snapshots, plan=plan,
+        holdings=held, weights=weights, backtest_config=NO_COSTS, generated_at=now,
+    )
+    write_plan(tmp_path, date(2026, 12, 9), a_price=60.0)
+
+    summary = summarize_reports(tmp_path, days=7, today=TODAY)
+
+    by_name = {asset.asset: asset for asset in summary.assets}
+    assert by_name["C"].in_latest is False
+    assert "C" not in [asset.asset for asset in summary.outside_band]
+    assert "C" not in render_markdown(summary).split("## Warnungen")[-1]

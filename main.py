@@ -63,8 +63,12 @@ async def main(argv=None):
     if portfolio.holdings_source == "trading212":
         from bot.t212_holdings import trading212_holdings_loader
 
-        # Read-only: positions and cash only, through the demo-locked client.
-        holdings_loader = trading212_holdings_loader(portfolio, "credentials.json")
+        def holdings_loader():
+            # Read-only: positions and cash only, through the demo-locked
+            # client. The portfolio file is read again on every run, so a
+            # changed ticker mapping takes effect without a restart.
+            current = load_portfolio_file(args.portfolio)
+            return trading212_holdings_loader(current, "credentials.json")()
 
     bot = RebalanceBot(args.portfolio, run_at=args.run_at, holdings_loader=holdings_loader)
     if args.once:
