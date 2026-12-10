@@ -3,6 +3,7 @@
   "last_rebalance": null,
   "allowance_used": 0.0,
   "loss_pot": 0.0,
+  "taxed_income": 0.0,
   "lots": {
     "IUSA.DE": [{"quantity": 100, "unit_cost": 45.00, "bought": "2024-03-01"}],
     "EXSA.DE": [{"quantity": 100, "unit_cost": 48.00, "bought": "2024-03-01"}],

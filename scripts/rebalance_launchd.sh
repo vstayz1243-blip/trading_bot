@@ -62,6 +62,9 @@ if [[ ! -f "$REPO/portfolio.json" ]]; then
   exit 1
 fi
 
+# The path goes into XML, so escape its special characters.
+XML_REPO="$(printf '%s' "$REPO" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+
 CALENDAR=""
 for DAY in 1 2 3 4 5; do
   CALENDAR+="    <dict><key>Weekday</key><integer>${DAY}</integer><key>Hour</key><integer>${HOUR}</integer><key>Minute</key><integer>${MINUTE}</integer></dict>
@@ -73,10 +76,10 @@ CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <plist version=\"1.0\">
 <dict>
   <key>Label</key><string>${LABEL}</string>
-  <key>WorkingDirectory</key><string>${REPO}</string>
+  <key>WorkingDirectory</key><string>${XML_REPO}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${REPO}/.venv/bin/python</string>
+    <string>${XML_REPO}/.venv/bin/python</string>
     <string>main.py</string>
     <string>--once</string>
     <string>--portfolio</string>
@@ -85,8 +88,8 @@ CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
   <key>StartCalendarInterval</key>
   <array>
 ${CALENDAR}  </array>
-  <key>StandardOutPath</key><string>${REPO}/reports/launchd-rebalance.log</string>
-  <key>StandardErrorPath</key><string>${REPO}/reports/launchd-rebalance.log</string>
+  <key>StandardOutPath</key><string>${XML_REPO}/reports/launchd-rebalance.log</string>
+  <key>StandardErrorPath</key><string>${XML_REPO}/reports/launchd-rebalance.log</string>
 </dict>
 </plist>"
 
@@ -96,8 +99,12 @@ if [[ "$ACTION" == "--print" ]]; then
 fi
 
 mkdir -p "$REPO/reports" "$(dirname "$PLIST")"
+# Check the new job before the old one is removed.
+TMP_PLIST="$(mktemp "${TMPDIR:-/tmp}/${LABEL}.XXXXXX")"
+trap 'rm -f "$TMP_PLIST"' EXIT
+printf '%s\n' "$CONTENT" > "$TMP_PLIST"
+plutil -lint "$TMP_PLIST" >/dev/null
 launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
-printf '%s\n' "$CONTENT" > "$PLIST"
-plutil -lint "$PLIST" >/dev/null
+mv "$TMP_PLIST" "$PLIST"
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "Installed ${LABEL}: weekdays at ${TIME}, repository ${REPO}."

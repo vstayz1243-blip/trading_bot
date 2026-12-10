@@ -226,3 +226,24 @@ def test_a_deposit_buys_underweight_assets_even_when_not_due():
     assert plan.cash_after == pytest.approx(0.0)
     with pytest.raises(ValueError):
         build_rebalance_plan(ASSETS, recent, WEIGHTS, now=NOW, contribution=-5.0)
+
+
+def test_a_loss_sale_refunds_tax_already_paid_this_year():
+    # A was bought at 150 and is worth 100: selling 20 realises a 1,000 loss.
+    lots = Holdings(
+        cash=0.0,
+        lots={"A": [Lot(70.0, 150.0)], "B": [Lot(60.0, 50.0)]},
+        allowance_used=1000.0,
+        taxed_income=2000.0,
+    )
+    tax = TaxConfig()
+
+    plan = build_rebalance_plan(ASSETS, lots, WEIGHTS, backtest_config=NO_COSTS, tax_config=tax, now=NOW)
+
+    sell = plan.orders[0]
+    assert sell.side == "SELL"
+    assert sell.estimated_tax == pytest.approx(-1000.0 * GERMAN_TAX_RATE)
+    # Without income taxed earlier this year there is nothing to refund.
+    plain = Holdings(cash=0.0, lots=lots.lots, allowance_used=1000.0)
+    plan = build_rebalance_plan(ASSETS, plain, WEIGHTS, backtest_config=NO_COSTS, tax_config=tax, now=NOW)
+    assert plan.orders[0].estimated_tax == pytest.approx(0.0)

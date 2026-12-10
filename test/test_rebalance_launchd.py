@@ -52,3 +52,16 @@ def test_print_refuses_an_unsuitable_checkout(tmp_path, kwargs, args):
     result = run("--print", "--repo", str(repo), *args)
     assert result.returncode != 0
     assert result.stdout == ""
+
+
+def test_print_escapes_xml_characters_in_the_path(tmp_path):
+    repo = tmp_path / "R&D <bots>"
+    repo.mkdir()
+    fake_repo(repo)
+
+    result = run("--print", "--repo", str(repo))
+
+    assert result.returncode == 0, result.stderr
+    plist = plistlib.loads(result.stdout.encode())
+    assert plist["WorkingDirectory"] == str(repo.resolve())
+    assert plist["ProgramArguments"][0] == f"{repo.resolve()}/.venv/bin/python"

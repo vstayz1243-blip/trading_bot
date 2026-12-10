@@ -66,12 +66,15 @@ class Holdings:
     cash: float
     lots: Mapping[str, Sequence[Lot]] = field(default_factory=dict)
     last_rebalance: date | None = None
-    # Tax state of the current year, as the broker shows it.
+    # Tax state of the current year, as the broker shows it: the allowance
+    # used, the loss carried forward and the taxable income above the
+    # allowance already taxed this year (a later loss refunds its tax).
     allowance_used: float = 0.0
     loss_pot: float = 0.0
+    taxed_income: float = 0.0
 
     def __post_init__(self) -> None:
-        for name in ("cash", "allowance_used", "loss_pot"):
+        for name in ("cash", "allowance_used", "loss_pot", "taxed_income"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
                 raise ValueError(f"{name} must be a non-negative number.")
@@ -329,6 +332,7 @@ def _tax_account(
     account.year = as_of.year
     account.allowance_used = min(holdings.allowance_used, tax_config.allowance)
     account.loss_pot = holdings.loss_pot
+    account.taxed_income = holdings.taxed_income
     return account
 
 
@@ -336,7 +340,7 @@ def load_holdings_file(path: str | Path) -> Holdings:
     """Read holdings typed into a JSON file by hand.
 
     Format: ``{"cash": 0, "last_rebalance": "2025-12-15", "allowance_used":
-    0, "loss_pot": 0, "lots": {"SPY": [{"quantity": 10, "unit_cost": 450.0,
+    0, "loss_pot": 0, "taxed_income": 0, "lots": {"SPY": [{"quantity": 10, "unit_cost": 450.0,
     "bought": "2023-02-01"}]}}``; asset names are upper-cased.
     """
     try:
@@ -367,6 +371,7 @@ def load_holdings_file(path: str | Path) -> Holdings:
             last_rebalance=day(data.get("last_rebalance")),
             allowance_used=float(data.get("allowance_used", 0.0)),
             loss_pot=float(data.get("loss_pot", 0.0)),
+            taxed_income=float(data.get("taxed_income", 0.0)),
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"Invalid holdings file {path}: {exc}") from exc

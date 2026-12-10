@@ -59,43 +59,83 @@ class CheckedOrder:
 def apply_risk_limits(
     plan: RebalancePlan, limits: RiskLimits = RISK_LIMITS
 ) -> tuple[CheckedOrder, ...]:
-    """Cut each planned order to the central risk limits."""
+    """Cut each planned order to the central risk limits.
+
+    Sales come first. When a sale is cut, it frees less cash than the plan
+    assumed, so the buys are then scaled down to the cash that the cut
+    sales (plus the cash and deposit of the plan) actually provide.
+    """
     values = {row.asset: row.value for row in plan.rows}
     step = 10 ** -limits.quantity_precision
-    checked = []
-    for order in plan.orders:
-        notional = min(order.notional, limits.max_order_value)
-        reasons = []
-        if notional < order.notional:
-            reasons.append(f"max_order_value {limits.max_order_value:g}")
-        if order.side == "BUY":
-            room = max(limits.max_position_value - values.get(order.asset, 0.0), 0.0)
-            if notional > room:
-                notional = room
-                reasons.append(f"max_position_value {limits.max_position_value:g}")
-        quantity = math.floor(notional / order.price / step) * step if order.price > 0 else 0.0
-        quantity = round(min(quantity, order.quantity), limits.quantity_precision)
+
+    def floor_quantity(notional: float, price: float) -> float:
+        if price <= 0 or notional <= 0:
+            return 0.0
+        quantity = math.floor(notional / price / step + 1e-9) * step
+        return round(quantity, limits.quantity_precision)
+
+    def checked_order(order, quantity, reasons) -> CheckedOrder:
+        quantity = min(quantity, floor_quantity(order.notional, order.price) or quantity)
         if quantity <= 0:
             status = "BLOCKED"
         elif reasons:
             status = "LIMITED"
         else:
             status = "OK"
-            quantity = order.quantity
-        checked.append(
-            CheckedOrder(
-                side=order.side,
-                asset=order.asset,
-                planned_quantity=order.quantity,
-                planned_notional=order.notional,
-                quantity=quantity,
-                notional=quantity * order.price,
-                price=order.price,
-                status=status,
-                reason=", ".join(reasons) or "within limits",
-            )
+        return CheckedOrder(
+            side=order.side,
+            asset=order.asset,
+            planned_quantity=order.quantity,
+            planned_notional=order.notional,
+            quantity=quantity,
+            notional=quantity * order.price,
+            price=order.price,
+            status=status,
+            reason=", ".join(reasons) or "within limits",
         )
-    return tuple(checked)
+
+    results: dict[int, CheckedOrder] = {}
+    cash = plan.cash + plan.contribution
+    for index, order in enumerate(plan.orders):
+        if order.side != "SELL":
+            continue
+        reasons = []
+        notional = min(order.notional, limits.max_order_value)
+        if notional < order.notional:
+            reasons.append(f"max_order_value {limits.max_order_value:g}")
+        checked = checked_order(order, floor_quantity(notional, order.price), reasons)
+        results[index] = checked
+        share = checked.notional / order.notional if order.notional > 0 else 0.0
+        cash += (order.notional - order.fee - order.estimated_tax) * share
+
+    buys = []
+    for index, order in enumerate(plan.orders):
+        if order.side != "BUY":
+            continue
+        reasons = []
+        notional = min(order.notional, limits.max_order_value)
+        if notional < order.notional:
+            reasons.append(f"max_order_value {limits.max_order_value:g}")
+        room = max(limits.max_position_value - values.get(order.asset, 0.0), 0.0)
+        if notional > room:
+            notional = room
+            reasons.append(f"max_position_value {limits.max_position_value:g}")
+        buys.append((index, order, notional, reasons))
+
+    fee_rate = {
+        index: (order.fee / order.notional if order.notional > 0 else 0.0)
+        for index, order, _, _ in buys
+    }
+    needed = sum(notional * (1 + fee_rate[index]) for index, _, notional, _ in buys)
+    budget = max(cash, 0.0)
+    scale = min(1.0, budget / needed) if needed > 0 else 1.0
+    for index, order, notional, reasons in buys:
+        if scale < 1.0 - 1e-12:
+            notional *= scale
+            reasons = reasons + ["cash after limited sales"]
+        results[index] = checked_order(order, floor_quantity(notional, order.price), reasons)
+
+    return tuple(results[index] for index in range(len(plan.orders)))
 
 
 def next_run(now: datetime, run_at: time = DEFAULT_RUN_AT) -> datetime:

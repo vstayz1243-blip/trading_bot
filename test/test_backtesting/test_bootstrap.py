@@ -179,7 +179,7 @@ def snapshot(ticker, bars):
     )
 
 
-def write_portfolio_report(tmp_path):
+def write_portfolio_report(tmp_path, **portfolio_options):
     from backtesting.models import BacktestConfig
     from backtesting.portfolio import PortfolioConfig, run_portfolio_backtest
     from backtesting.reporting import save_portfolio_report
@@ -188,7 +188,7 @@ def write_portfolio_report(tmp_path):
         "A": snapshot("A", wave()),
         "B": snapshot("B", wave(drift=0.3, phase=1.0)),
     }
-    config = PortfolioConfig(warmup_bars=40)
+    config = PortfolioConfig(warmup_bars=40, **portfolio_options)
     result = run_portfolio_backtest(
         {name: s.bars for name, s in snapshots.items()}, TREND, config
     )
@@ -245,3 +245,14 @@ def test_bootstrap_command_rejects_other_reports(tmp_path):
 
     with pytest.raises(SystemExit):
         main(["bootstrap", "--portfolio-report", str(bogus)])
+
+
+def test_bootstrap_command_refuses_reports_with_contributions(tmp_path, capsys):
+    from backtesting.cli import main
+
+    source, result = write_portfolio_report(tmp_path, contribution=100.0)
+    assert result.strategy.contributed > 0
+
+    with pytest.raises(SystemExit):
+        main(["bootstrap", "--portfolio-report", str(source), "--samples", "50"])
+    assert "contributions" in capsys.readouterr().err

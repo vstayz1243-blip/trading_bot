@@ -76,6 +76,8 @@ def test_the_wrapper_exposes_no_order_methods():
         ([], {"currency": "USD", "cash": {"availableToTrade": 1.0}}),
         ([], {"currency": "EUR"}),
         ([{"instrument": {}, "quantity": 1}], None),
+        ([], {"currency": "EUR", "cash": {"availableToTrade": -150.0}}),
+        ([{"instrument": {"ticker": "IUSAd_EQ"}, "quantity": 1, "averagePricePaid": 50.0}], None),
     ],
 )
 def test_unexpected_account_data_is_rejected(positions, summary):
@@ -151,3 +153,39 @@ def test_bot_passes_the_loader_to_refresh(tmp_path):
     )
     bot.run_once()
     assert seen["loader"] is loader
+
+
+def test_main_rereads_the_portfolio_file_for_every_holdings_load(tmp_path, monkeypatch):
+    import asyncio
+
+    import bot.rebalance_bot as rebalance_bot
+    import bot.t212_holdings as t212
+    import main
+
+    path = write_portfolio(tmp_path)
+    maps = []
+
+    def fake_loader(portfolio, credentials_path):
+        maps.append(portfolio.trading212_tickers)
+        return lambda: Holdings(cash=0.0)
+
+    captured = {}
+
+    class FakeBot:
+        def __init__(self, portfolio_path, run_at, holdings_loader):
+            captured["loader"] = holdings_loader
+
+        def run_once(self):
+            captured["loader"]()
+            return tmp_path / "journal.json"
+
+    monkeypatch.setattr(t212, "trading212_holdings_loader", fake_loader)
+    monkeypatch.setattr(rebalance_bot, "RebalanceBot", FakeBot)
+
+    asyncio.run(main.main(["--portfolio", str(path), "--once"]))
+    data = json.loads(path.read_text())
+    data["assets"]["IUSA.DE"]["trading212"] = "IUSAx_EQ"
+    path.write_text(json.dumps(data))
+    captured["loader"]()
+
+    assert maps == [{"IUSAd_EQ": "IUSA.DE"}, {"IUSAx_EQ": "IUSA.DE"}]

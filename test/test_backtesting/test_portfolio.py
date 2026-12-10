@@ -790,3 +790,29 @@ def test_without_rebalance_sells_only_cash_buys_the_underweight_asset():
         PortfolioConfig(contribution=-1.0)
     with pytest.raises(TypeError):
         PortfolioConfig(rebalance_sells="no")
+
+
+def test_first_year_vorabpauschale_starts_from_the_previous_year_end():
+    from backtesting.portfolio import run_always_invested
+    from backtesting.taxes import TaxConfig
+
+    # 2023: 100 until 2023-06-30, then 120 until year end; 2024 flat at 120.
+    days = [datetime(2022, 12, 20) + timedelta(days=i) for i in range(400)]
+    def price(day):
+        if day.year == 2022:
+            return 90.0
+        return 100.0 if day < datetime(2023, 7, 1) else 120.0
+    bars = tuple(OHLCVBar(d, price(d), price(d), price(d), price(d), 1.0) for d in days)
+    warmup = next(i for i, d in enumerate(days) if d >= datetime(2023, 3, 1))
+    tax = TaxConfig(allowance=0.0, base_rates={2023: 0.03})
+
+    result = run_always_invested(
+        {"A": bars},
+        PortfolioConfig(warmup_bars=warmup, rebalance_bars=None),
+        BacktestConfig(initial_capital=10_000.0, fee_rate=0.0, slippage_rate=0.0, cash_rate=0.0),
+        tax_config=tax,
+    )
+
+    # 100 units bought in March: start price 90 (last close of 2022),
+    # 10 of 12 months -> 100 * 90 * 0.03 * 0.7 * 10/12 = 157.5 deemed income.
+    assert result.strategy.taxes_paid == pytest.approx(157.5 * tax.rate)

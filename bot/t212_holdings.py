@@ -65,8 +65,9 @@ def holdings_from_trading212(
 
     ``ticker_map`` maps Trading 212 tickers (``IUSAd_EQ``) to the portfolio
     tickers (``IUSA.DE``). Positions of other instruments are left out and
-    returned, so the caller can report them. Every mapped position must be
-    priced in ``currency``.
+    returned, so the caller can report them. Every mapped position must
+    state its currency and be priced in ``currency``; negative cash is an
+    error.
     """
     if not isinstance(account, ReadOnlyTrading212):
         raise TypeError("account must be wrapped in ReadOnlyTrading212.")
@@ -82,6 +83,11 @@ def holdings_from_trading212(
         cash = _number(summary["cash"]["availableToTrade"], "cash")
     except (KeyError, TypeError) as exc:
         raise ValueError("Trading 212 returned no available cash.") from exc
+    if cash < 0:
+        raise ValueError(
+            f"The account shows negative available cash ({cash:.2f}); settle it "
+            "before planning."
+        )
 
     lots: dict[str, list[Lot]] = {}
     unmapped = []
@@ -97,7 +103,9 @@ def holdings_from_trading212(
         if asset is None:
             unmapped.append(ticker)
             continue
-        position_currency = str(instrument.get("currencyCode") or currency).upper()
+        if not instrument.get("currencyCode"):
+            raise ValueError(f"Trading 212 returned no currency for {ticker}.")
+        position_currency = str(instrument["currencyCode"]).upper()
         if position_currency != currency:
             raise ValueError(f"{ticker} is priced in {position_currency}, not {currency}.")
         price = _number(
@@ -110,11 +118,12 @@ def holdings_from_trading212(
 
     base = base or Holdings(cash=0.0)
     holdings = Holdings(
-        cash=max(cash, 0.0),
+        cash=cash,
         lots=lots,
         last_rebalance=base.last_rebalance,
         allowance_used=base.allowance_used,
         loss_pot=base.loss_pot,
+        taxed_income=base.taxed_income,
     )
     return holdings, tuple(sorted(unmapped))
 
