@@ -69,6 +69,7 @@ WALK_FORWARD_COMMAND = "walk-forward"
 PORTFOLIO_COMMAND = "portfolio"
 SIGNALS_COMMAND = "signals"
 CONVERT_COMMAND = "convert-currency"
+BOOTSTRAP_COMMAND = "bootstrap"
 
 
 class HistoricalDataProvider(Protocol):
@@ -1117,6 +1118,97 @@ def format_signals(report) -> str:
     return "\n".join(lines)
 
 
+def build_bootstrap_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli bootstrap",
+        description=(
+            "Block bootstrap of a verified portfolio report: confidence "
+            "intervals for annual return, Sharpe ratio and maximum drawdown "
+            "of the strategy, its always-invested benchmark and their "
+            "difference."
+        ),
+    )
+    parser.add_argument(
+        "--portfolio-report",
+        type=Path,
+        required=True,
+        help="Verified report written by the portfolio command.",
+    )
+    parser.add_argument("--report", type=Path, help="Optional output path.")
+    parser.add_argument("--samples", type=int, default=2000)
+    parser.add_argument(
+        "--block-bars",
+        type=int,
+        default=63,
+        help="Length of the resampled blocks in bars (default: 63, a quarter).",
+    )
+    parser.add_argument("--confidence", type=float, default=0.95)
+    parser.add_argument("--seed", type=int, default=0)
+    return parser
+
+
+def run_bootstrap_cli(args: argparse.Namespace):
+    """Return (report path or None, source report, BootstrapResult)."""
+    from backtesting.bootstrap import BootstrapConfig, bootstrap_comparison
+    from backtesting.reporting import load_portfolio_report, save_bootstrap_report
+
+    source = load_portfolio_report(args.portfolio_report)
+    config = BootstrapConfig(
+        samples=args.samples,
+        block_bars=args.block_bars,
+        confidence=args.confidence,
+        seed=args.seed,
+    )
+    result = bootstrap_comparison(
+        source["strategy"]["equity_curve"],
+        source["benchmark_always_invested"]["equity_curve"],
+        config,
+    )
+    path = None
+    if args.report is not None:
+        path = save_bootstrap_report(args.report, portfolio_report=source, result=result)
+    return path, source, result
+
+
+def format_bootstrap(source, result) -> str:
+    labels = {
+        "annual_return_pct": ("annual return %", "{:.1f}"),
+        "sharpe_ratio": ("Sharpe ratio", "{:.2f}"),
+        "max_drawdown_pct": ("max drawdown %", "{:.1f}"),
+    }
+    percent = round(result.config.confidence * 100)
+    lines = [
+        f"{len(source['snapshots'])} assets, {source['start'][:10]} to "
+        f"{source['end'][:10]} ({result.returns} daily returns); "
+        f"{result.config.samples} samples, blocks of {result.config.block_bars} "
+        f"bars, seed {result.config.seed}, {percent} % intervals.",
+        f"{'metric':16s} {'strategy':>22s} {'always invested':>22s} "
+        f"{'difference':>22s} {'better':>7s}",
+    ]
+    for comparison in result.comparisons:
+        name, pattern = labels[comparison.metric]
+
+        def cell(value):
+            return (
+                f"{pattern.format(value.point)} "
+                f"[{pattern.format(value.low)}, {pattern.format(value.high)}]"
+            )
+
+        marker = "*" if comparison.significant else " "
+        lines.append(
+            f"{name:16s} {cell(comparison.strategy):>22s} "
+            f"{cell(comparison.benchmark):>22s} "
+            f"{cell(comparison.difference):>21s}{marker} "
+            f"{comparison.share_strategy_better * 100:6.0f}%"
+        )
+    lines.append(
+        "*: the difference interval excludes zero. better: share of samples "
+        "in which the strategy beat the benchmark (lower drawdown counts as "
+        "better). Annual return uses 252 bars per year."
+    )
+    return "\n".join(lines)
+
+
 def build_convert_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backtesting.cli convert-currency",
@@ -1331,6 +1423,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_signals(report))
         if report_path is not None:
             print(f"Verified signal report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == BOOTSTRAP_COMMAND:
+        bootstrap_parser = build_bootstrap_parser()
+        bootstrap_args = bootstrap_parser.parse_args(arguments[1:])
+        try:
+            report_path, source, result = run_bootstrap_cli(bootstrap_args)
+        except (OSError, ValueError, TypeError) as exc:
+            bootstrap_parser.error(str(exc))
+        print(format_bootstrap(source, result))
+        if report_path is not None:
+            print(f"Verified bootstrap report: {report_path}")
         return 0
 
     if arguments and arguments[0] == CONVERT_COMMAND:

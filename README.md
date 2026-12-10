@@ -455,6 +455,29 @@ The command runs as a `PORTFOLIO_ANALYSIS` CPU task and writes a verified
 `portfolio_backtest` report with both runs' metrics, fills, equity and
 exposure curves; `--strategy-from-report` accepts it as well.
 
+### Is the difference real? Block bootstrap
+
+One backtest gives one number per metric. `bootstrap` resamples the daily
+returns of a verified portfolio report and gives confidence intervals for
+annual return, Sharpe ratio and maximum drawdown of the strategy, its
+always-invested benchmark and their difference:
+
+```bash
+.venv/bin/python -m backtesting.cli bootstrap \
+  --portfolio-report reports/portfolio.json \
+  --report reports/portfolio-bootstrap.json
+```
+
+Strategy and benchmark are resampled with the same days (paired), in
+contiguous blocks of `--block-bars` days (default 63) so trends and the
+strategy's long cash phases stay intact; `--samples` (default 2000),
+`--confidence` (default 0.95) and `--seed` (default 0) make the result
+reproducible. A `*` marks a difference whose interval excludes zero; the
+last column is the share of samples in which the strategy was better (a
+lower drawdown counts as better). Annual return here uses 252 bars per
+year. The bootstrap can only reshuffle the history it is given: it does not
+invent crises that history lacks.
+
 ### Signal report (read-only)
 
 `signals` evaluates the portfolio backtest's decision rule at the last bar

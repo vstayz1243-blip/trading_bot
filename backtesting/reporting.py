@@ -14,6 +14,7 @@ from backtesting.models import (
     BacktestConfig,
     BacktestResult,
 )
+from backtesting.bootstrap import BootstrapResult, Interval
 from backtesting.grids import AnyParameterGrid
 from backtesting.optimization import (
     BacktestSummary,
@@ -43,6 +44,7 @@ WALK_FORWARD_REPORT_TYPE = "walk_forward_optimization"
 COMPARISON_REPORT_TYPE = "strategy_comparison"
 PORTFOLIO_REPORT_TYPE = "portfolio_backtest"
 SIGNAL_REPORT_TYPE = "portfolio_signals"
+BOOTSTRAP_REPORT_TYPE = "portfolio_bootstrap"
 
 
 class BacktestReportError(ValueError):
@@ -416,6 +418,71 @@ def load_portfolio_report(path: str | Path) -> dict[str, Any]:
     return payload
 
 
+def save_bootstrap_report(
+    path: str | Path,
+    *,
+    portfolio_report: Mapping[str, Any],
+    result: BootstrapResult,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist bootstrap intervals for a verified portfolio report.
+
+    The source report is referenced by its checksum; its assets, period
+    and configurations are copied so the result can be read on its own.
+    """
+    if not isinstance(result, BootstrapResult):
+        raise TypeError("result must be a BootstrapResult.")
+    if portfolio_report.get("report_type") != PORTFOLIO_REPORT_TYPE:
+        raise ValueError("portfolio_report must be a loaded portfolio report.")
+    generated_at = generated_at or datetime.now(timezone.utc)
+    if not isinstance(generated_at, datetime):
+        raise TypeError("generated_at must be a datetime.")
+
+    def interval(value: Interval) -> dict[str, float]:
+        return {"point": value.point, "low": value.low, "high": value.high}
+
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": BOOTSTRAP_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "portfolio_report_checksum_sha256": _checksum(dict(portfolio_report)),
+        "assets": sorted(portfolio_report["snapshots"]),
+        "start": portfolio_report["start"],
+        "end": portfolio_report["end"],
+        "strategy_config": portfolio_report["strategy_config"],
+        "portfolio_config": portfolio_report["portfolio_config"],
+        "backtest_config": portfolio_report["backtest_config"],
+        "bootstrap_config": {
+            "samples": result.config.samples,
+            "block_bars": result.config.block_bars,
+            "confidence": result.config.confidence,
+            "seed": result.config.seed,
+            "periods_per_year": result.config.periods_per_year,
+        },
+        "returns": result.returns,
+        "metrics": {
+            comparison.metric: {
+                "strategy": interval(comparison.strategy),
+                "benchmark_always_invested": interval(comparison.benchmark),
+                "difference": interval(comparison.difference),
+                "share_strategy_better": comparison.share_strategy_better,
+                "significant": comparison.significant,
+            }
+            for comparison in result.comparisons
+        },
+    }
+    document = {**payload, "checksum_sha256": _checksum(payload)}
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_bootstrap_report(path: str | Path) -> dict[str, Any]:
+    """Load a bootstrap report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Bootstrap report")
+    if payload.get("report_type") != BOOTSTRAP_REPORT_TYPE:
+        raise BacktestReportError("Bootstrap report has an unexpected report type.")
+    return payload
+
+
 def save_signal_report(
     path: str | Path,
     *,
@@ -577,6 +644,7 @@ def load_report(path: str | Path) -> dict[str, Any]:
         COMPARISON_REPORT_TYPE,
         PORTFOLIO_REPORT_TYPE,
         SIGNAL_REPORT_TYPE,
+        BOOTSTRAP_REPORT_TYPE,
     ):
         raise BacktestReportError(f"Unknown report type {report_type!r}.")
     return payload
@@ -603,7 +671,12 @@ def strategy_config_from_report(
         raise ValueError(f"selection must be one of {list(REPORT_SELECTIONS)}.")
 
     report_type = report.get("report_type")
-    if report_type in (None, PORTFOLIO_REPORT_TYPE, SIGNAL_REPORT_TYPE):
+    if report_type in (
+        None,
+        PORTFOLIO_REPORT_TYPE,
+        SIGNAL_REPORT_TYPE,
+        BOOTSTRAP_REPORT_TYPE,
+    ):
         data = report.get("strategy_config")
     elif report_type == OPTIMIZATION_REPORT_TYPE:
         data = report.get("best_config")
