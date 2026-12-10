@@ -3,13 +3,23 @@
 Default: the daily rebalancing bot (``bot/rebalance_bot.py``), which plans
 the yearly band rebalancing of a portfolio file and only records it in a
 dry-run journal. ``--mode llm`` starts the previous LLM-agent bot for a
-single ticker. Both modes are locked to DRY_RUN; no order is sent.
+single ticker; it is experimental, because the backtests support neither its
+intraday single-stock trading nor its 5 % stop (docs/LIVE_BOT_REVIEW.md).
+Both modes are locked to DRY_RUN; no order is sent.
 """
 
 import argparse
 import asyncio
 import logging
 from datetime import time
+
+logger = logging.getLogger(__name__)
+
+LLM_MODE_WARNING = (
+    "Experimenteller Modus: Die Backtests stützen weder den LLM-Handel einer "
+    "Einzelaktie im Minutentakt noch den 5-%-Stop (docs/LIVE_BOT_REVIEW.md). "
+    "Nur DRY_RUN, keine Orders."
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("rebalance", "llm"),
         default="rebalance",
-        help="rebalance: daily rebalancing plan (default); llm: LLM agents.",
+        help="rebalance: daily rebalancing plan (default); llm: experimental LLM agents.",
     )
     parser.add_argument(
         "--portfolio",
@@ -46,6 +56,8 @@ async def main(argv=None):
 
     if args.mode == "llm":
         from bot.trading_bot import TradingBot
+
+        logger.warning(LLM_MODE_WARNING)
 
         bot = TradingBot(
             credentials_path="credentials.json",

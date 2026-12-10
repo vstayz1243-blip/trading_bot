@@ -732,7 +732,10 @@ credentials and sends no order. `--once` runs it a single time now.
 
 `python main.py --mode llm` starts the previous LLM-agent bot for one ticker
 (`--ticker`, default `AAPL_US_EQ`; `--interval`, default 300 seconds), also
-DRY_RUN only.
+DRY_RUN only. This mode is **experimental**: the backtests found no support for
+intraday single-stock decisions or the 5 % stop it uses (see
+`docs/LIVE_BOT_REVIEW.md`), and it logs a warning on start. Its code is kept
+unchanged for reference.
 
 Do not run account-connected scripts unless you understand which API endpoints they call. Distinguish read-only diagnostics from scripts that can place or modify orders.
 
