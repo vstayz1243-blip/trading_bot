@@ -739,7 +739,7 @@ Do not run account-connected scripts unless you understand which API endpoints t
 ## Tests
 
 ```bash
-PYTHONPATH=. python -m pytest -v
+.venv/bin/python -m pytest -q
 ```
 
 Default pytest discovery is scoped to `test/`. This deliberately excludes root-level and Ollama-local scripts that may require a running service, credentials, or external API access.
