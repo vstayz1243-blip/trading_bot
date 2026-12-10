@@ -26,9 +26,11 @@ The rule:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 from backtesting.models import BacktestConfig, OHLCVBar
 from backtesting.portfolio import align_bars
@@ -303,3 +305,43 @@ def _tax_account(
     account.allowance_used = min(holdings.allowance_used, tax_config.allowance)
     account.loss_pot = holdings.loss_pot
     return account
+
+
+def load_holdings_file(path: str | Path) -> Holdings:
+    """Read holdings typed into a JSON file by hand.
+
+    Format: ``{"cash": 0, "last_rebalance": "2025-12-15", "allowance_used":
+    0, "loss_pot": 0, "lots": {"SPY": [{"quantity": 10, "unit_cost": 450.0,
+    "bought": "2023-02-01"}]}}``; asset names are upper-cased.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read holdings file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("The holdings file must contain a JSON object.")
+
+    def day(value):
+        return None if value in (None, "") else date.fromisoformat(value)
+
+    try:
+        lots = {
+            asset.strip().upper(): [
+                Lot(
+                    quantity=float(lot["quantity"]),
+                    unit_cost=float(lot["unit_cost"]),
+                    bought=day(lot.get("bought")),
+                )
+                for lot in asset_lots
+            ]
+            for asset, asset_lots in (data.get("lots") or {}).items()
+        }
+        return Holdings(
+            cash=float(data.get("cash", 0.0)),
+            lots=lots,
+            last_rebalance=day(data.get("last_rebalance")),
+            allowance_used=float(data.get("allowance_used", 0.0)),
+            loss_pot=float(data.get("loss_pot", 0.0)),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(f"Invalid holdings file {path}: {exc}") from exc

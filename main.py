@@ -1,18 +1,76 @@
+"""Start the bot.
+
+Default: the daily rebalancing bot (``bot/rebalance_bot.py``), which plans
+the yearly band rebalancing of a portfolio file and only records it in a
+dry-run journal. ``--mode llm`` starts the previous LLM-agent bot for a
+single ticker. Both modes are locked to DRY_RUN; no order is sent.
+"""
+
+import argparse
 import asyncio
+import logging
+from datetime import time
 
-from bot.trading_bot import TradingBot
 
-
-async def main():
-
-    bot = TradingBot(
-        credentials_path="credentials.json",
-        interval=300,
-        ticker="AAPL_US_EQ",
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Trading bot (DRY_RUN only).")
+    parser.add_argument(
+        "--mode",
+        choices=("rebalance", "llm"),
+        default="rebalance",
+        help="rebalance: daily rebalancing plan (default); llm: LLM agents.",
     )
+    parser.add_argument(
+        "--portfolio",
+        default="portfolio.json",
+        help="Portfolio file for the rebalance mode.",
+    )
+    parser.add_argument(
+        "--run-at",
+        type=time.fromisoformat,
+        default=time(22, 30),
+        help="Local time for the daily run on weekdays (default 22:30).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run the rebalance mode once now and exit.",
+    )
+    parser.add_argument("--ticker", default="AAPL_US_EQ", help="Ticker for --mode llm.")
+    parser.add_argument("--interval", type=int, default=300, help="Seconds for --mode llm.")
+    return parser
 
+
+async def main(argv=None):
+    args = build_parser().parse_args(argv)
+
+    if args.mode == "llm":
+        from bot.trading_bot import TradingBot
+
+        bot = TradingBot(
+            credentials_path="credentials.json",
+            interval=args.interval,
+            ticker=args.ticker,
+        )
+        await bot.run()
+        return
+
+    from bot.rebalance_bot import RebalanceBot
+
+    bot = RebalanceBot(args.portfolio, run_at=args.run_at)
+    if args.once:
+        path = await asyncio.to_thread(bot.run_once)
+        print(f"Dry-Run-Journal: {path}")
+        return
     await bot.run()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+    )
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nBot manuell beendet.")

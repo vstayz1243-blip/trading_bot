@@ -40,3 +40,8 @@ reports/
 
 # Locally captured historical market data snapshots
 data/backtests/
+
+# Real holdings for the rebalancing plan (see examples/holdings.example.json)
+holdings.json
+*.holdings.json
+portfolio.json

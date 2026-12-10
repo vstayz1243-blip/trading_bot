@@ -1,0 +1,215 @@
+"""Daily rebalancing bot: the rule the backtests support, dry run only.
+
+Once per weekday after the close the bot loads fresh snapshots for the
+assets of a portfolio file, builds the rebalancing plan (yearly, with a
+band, no automatic stop) for the holdings file and records what it would
+do in a dry-run journal. It replaces the LLM agents as the default mode of
+``main.py``; the old mode stays available with ``--mode llm``.
+
+Safety:
+
+- Orders are never sent. The bot refuses to run unless ``SETTINGS.dry_run``
+  is True, and it imports neither the broker client nor the order
+  executor.
+- Every planned order passes the central ``RISK_LIMITS``: no order above
+  ``max_order_value`` and no buy that lifts a position above
+  ``max_position_value``. Orders the limits cut are marked ``LIMITED`` or
+  ``BLOCKED`` in the journal.
+- No credentials are read; holdings come from the hand-kept JSON file.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+
+from backtesting.cli import run_refresh
+from backtesting.portfolio_file import PortfolioFile, load_portfolio_file
+from backtesting.rebalance import RebalancePlan
+from config.risk_limits import RISK_LIMITS, RiskLimits
+from config.settings import SETTINGS
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_RUN_AT = time(22, 30)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedOrder:
+    side: str
+    asset: str
+    planned_quantity: float
+    planned_notional: float
+    quantity: float
+    notional: float
+    price: float
+    status: str  # OK, LIMITED or BLOCKED
+    reason: str
+
+
+def apply_risk_limits(
+    plan: RebalancePlan, limits: RiskLimits = RISK_LIMITS
+) -> tuple[CheckedOrder, ...]:
+    """Cut each planned order to the central risk limits."""
+    values = {row.asset: row.value for row in plan.rows}
+    step = 10 ** -limits.quantity_precision
+    checked = []
+    for order in plan.orders:
+        notional = min(order.notional, limits.max_order_value)
+        reasons = []
+        if notional < order.notional:
+            reasons.append(f"max_order_value {limits.max_order_value:g}")
+        if order.side == "BUY":
+            room = max(limits.max_position_value - values.get(order.asset, 0.0), 0.0)
+            if notional > room:
+                notional = room
+                reasons.append(f"max_position_value {limits.max_position_value:g}")
+        quantity = math.floor(notional / order.price / step) * step if order.price > 0 else 0.0
+        quantity = round(min(quantity, order.quantity), limits.quantity_precision)
+        if quantity <= 0:
+            status = "BLOCKED"
+        elif reasons:
+            status = "LIMITED"
+        else:
+            status = "OK"
+            quantity = order.quantity
+        checked.append(
+            CheckedOrder(
+                side=order.side,
+                asset=order.asset,
+                planned_quantity=order.quantity,
+                planned_notional=order.notional,
+                quantity=quantity,
+                notional=quantity * order.price,
+                price=order.price,
+                status=status,
+                reason=", ".join(reasons) or "within limits",
+            )
+        )
+    return tuple(checked)
+
+
+def next_run(now: datetime, run_at: time = DEFAULT_RUN_AT) -> datetime:
+    """The next weekday at ``run_at`` strictly after ``now``."""
+    candidate = datetime.combine(now.date(), run_at, tzinfo=now.tzinfo)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+class RebalanceBot:
+    def __init__(
+        self,
+        portfolio_path: str | Path,
+        run_at: time = DEFAULT_RUN_AT,
+        *,
+        refresh: Callable[[PortfolioFile], tuple[Path, RebalancePlan]] = run_refresh,
+        limits: RiskLimits = RISK_LIMITS,
+        settings: Any = SETTINGS,
+        clock: Callable[[], datetime] = datetime.now,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if not isinstance(run_at, time):
+            raise TypeError("run_at must be a datetime.time.")
+        self.portfolio_path = Path(portfolio_path)
+        self.run_at = run_at
+        self.refresh = refresh
+        self.limits = limits
+        self.settings = settings
+        self.clock = clock
+        self.sleep = sleep
+
+    def _check_dry_run(self) -> None:
+        if getattr(self.settings, "dry_run", None) is not True:
+            raise RuntimeError(
+                "Sicherheitsabbruch: der Rebalancing-Bot läuft nur im Dry-Run."
+            )
+
+    def run_once(self) -> Path:
+        """Refresh data, plan, check limits and write the dry-run journal."""
+        self._check_dry_run()
+        portfolio = load_portfolio_file(self.portfolio_path)
+        plan_path, plan = self.refresh(portfolio)
+        checked = apply_risk_limits(plan, self.limits)
+        self._check_dry_run()
+
+        logger.info("Rebalancing-Plan %s: %s", plan.as_of.date(), plan.reason)
+        if plan.stale:
+            logger.warning("Die Kursdaten sind veraltet; der Plan ist unsicher.")
+        for order in checked:
+            logger.info(
+                "DRY-RUN (nicht gesendet): %s %s %.6f ~ %.2f | %s (%s)",
+                order.side,
+                order.asset,
+                order.quantity,
+                order.notional,
+                order.status,
+                order.reason,
+            )
+
+        journal = {
+            "dry_run": True,
+            "orders_submitted": False,
+            "generated_at": self.clock().isoformat(),
+            "portfolio": portfolio.name,
+            "plan_report": str(plan_path),
+            "as_of": plan.as_of.isoformat(),
+            "stale": plan.stale,
+            "due": plan.due,
+            "reason": plan.reason,
+            "estimated_tax": plan.estimated_tax,
+            "risk_limits": {
+                "max_order_value": self.limits.max_order_value,
+                "max_position_value": self.limits.max_position_value,
+            },
+            "orders": [
+                {
+                    "side": order.side,
+                    "asset": order.asset,
+                    "planned_quantity": order.planned_quantity,
+                    "planned_notional": order.planned_notional,
+                    "quantity": order.quantity,
+                    "notional": order.notional,
+                    "price": order.price,
+                    "status": order.status,
+                    "reason": order.reason,
+                }
+                for order in checked
+            ],
+        }
+        path = portfolio.report_dir / f"dry-run-{plan.as_of.date().isoformat()}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(journal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        logger.info("Dry-Run-Journal: %s", path)
+        return path
+
+    async def run(self) -> None:
+        """Run once per weekday at ``run_at`` until cancelled."""
+        self._check_dry_run()
+        logger.info(
+            "Rebalancing-Bot gestartet | Portfolio=%s | täglich %s | DRY_RUN=%s",
+            self.portfolio_path,
+            self.run_at.strftime("%H:%M"),
+            self.settings.dry_run,
+        )
+        while True:
+            now = self.clock()
+            due = next_run(now, self.run_at)
+            logger.info("Nächster Lauf: %s", due.isoformat(timespec="minutes"))
+            await self.sleep(max((due - now).total_seconds(), 0.0))
+            try:
+                await asyncio.to_thread(self.run_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Rebalancing-Lauf fehlgeschlagen.")
+

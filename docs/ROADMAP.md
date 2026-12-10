@@ -247,6 +247,29 @@ die Streuung selbst der Schutz.
   im verifizierten Report. Acht neue Tests, darunter einer, der
   Broker-Imports im Modul ausschließt.
 
+## Stage 8: Rebalancing im Alltag und Live-Bot-Umbau (erledigt)
+
+- [x] Portfolio-Datei (`backtesting/portfolio_file.py`): Titel, Gewichte,
+  Teilfreistellung, Fonds oder nicht, Regel, Kosten, Steuer, Pfade.
+- [x] `python -m backtesting.cli refresh --portfolio portfolio.json`: lädt
+  alle Snapshots mit Datenreparatur neu und schreibt den Rebalancing-Plan.
+- [x] Vorlage für die sechs UCITS-ETFs (`examples/portfolio.ucits.json`)
+  und für den Bestand (`examples/holdings.example.json`); die echten
+  Dateien `portfolio.json` und `holdings.json` ignoriert Git. Ob Trading 212
+  alle sechs anbietet, ist weiterhin nicht geprüft.
+- [x] Live-Bot: `main.py` startet jetzt standardmäßig den
+  Rebalancing-Bot (`bot/rebalance_bot.py`). Er läuft werktags um 22:30,
+  nutzt `refresh`, kürzt jede Order auf `MAX_ORDER_VALUE` und
+  `MAX_POSITION_VALUE` und schreibt nur ein Dry-Run-Journal. Kein Stop,
+  keine LLM-Entscheidung, kein Broker-Zugriff, keine Zugangsdaten. Der
+  bisherige LLM-Bot bleibt mit `--mode llm` erreichbar.
+- [x] 17 neue Tests, darunter: Bot verweigert den Lauf ohne `DRY_RUN`,
+  importiert weder Broker noch Executor, Orders halten die Limits ein.
+
+Hinweis: Mit den heutigen Limits (500 € pro Order, 1.000 € pro Position)
+kürzt der Bot die Orders eines echten Portfolios stark. Das ist gewollt;
+die Limits bleiben unverändert, bis du anders entscheidest.
+
 ## Stage 4: Momentum-Rotation (zurückgestellt)
 
 Nach Stage 3b und 5 unwahrscheinlich lohnend: Sie handelt monatlich und
@@ -265,10 +288,9 @@ zahlt damit genau die Steuern, die seltenes Umschichten spart.
 1. **Handelbarkeit bei Trading 212:** Welche der sechs UCITS-Instrumente
    (IUSA.DE, EXSA.DE, IQQE.DE, IBCL.DE, 4GLD.DE, EXH1.DE) sind verfügbar?
    Nicht geprüft.
-2. **Live-Bot:** Welche Vorschläge aus `docs/LIVE_BOT_REVIEW.md` sollen
-   umgesetzt werden (deterministische Regel statt LLM-Entscheidung, Takt,
-   Stop-Regel, bereinigte Kurse)? Keine Änderung ohne ausdrückliche
-   Freigabe.
+2. **Risiko-Limits für das Portfolio:** `MAX_ORDER_VALUE` (500 €) und
+   `MAX_POSITION_VALUE` (1.000 €) passen zu einer Einzelaktie, nicht zu
+   einem ganzen Portfolio. Ändern nur mit ausdrücklicher Freigabe.
 3. **Tägliches Signal-Tracking:** Geplanter Lauf des Signal-Reports? Nur mit
    ausdrücklicher Freigabe, weil es eine dauerhafte Einrichtung ist.
 

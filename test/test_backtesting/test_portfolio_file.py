@@ -1,0 +1,117 @@
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backtesting.cli import main, run_refresh
+from backtesting.models import OHLCVBar
+from backtesting.portfolio_file import load_portfolio_file
+from backtesting.reporting import load_rebalance_report
+
+NOW = datetime(2026, 12, 10, 22, 0, tzinfo=timezone.utc)
+PRICES = {"AAA.DE": 100.0, "BBB.DE": 50.0}
+
+
+class FakeProvider:
+    calls = []
+
+    def __init__(self):
+        self.last_repairs = {"dropped": 0, "clamped": 0, "spikes": 0}
+
+    def fetch(self, ticker, period, interval, start=None, end=None, repair=False):
+        FakeProvider.calls.append((ticker, period, interval, repair))
+        price = PRICES[ticker]
+        return [
+            OHLCVBar(datetime(2026, 12, 1) + timedelta(days=i), price, price, price, price, 1.0)
+            for i in range(9)
+        ]
+
+
+def write_portfolio(tmp_path, **overrides):
+    data = {
+        "name": "test",
+        "assets": {"aaa.de": {"weight": 0.5, "exemption": 0.3}, "BBB.DE": {"fund": False}},
+        "rule": {"band": 0.03, "every_days": 365},
+        "costs": {"fee_rate": 0.0, "slippage_rate": 0.0},
+        "tax": {"allowance": 0.0},
+        "history": "1y",
+        "data_dir": str(tmp_path / "data"),
+        "holdings_file": str(tmp_path / "holdings.json"),
+        "report_dir": str(tmp_path / "reports"),
+    }
+    data.update(overrides)
+    path = tmp_path / "portfolio.json"
+    path.write_text(json.dumps(data))
+    (tmp_path / "holdings.json").write_text(json.dumps({
+        "cash": 0,
+        "lots": {
+            "AAA.DE": [{"quantity": 70, "unit_cost": 80.0, "bought": "2024-01-02"}],
+            "BBB.DE": [{"quantity": 60, "unit_cost": 50.0}],
+        },
+    }))
+    return path
+
+
+def test_portfolio_file_fills_missing_weights_and_builds_the_tax_config(tmp_path):
+    portfolio = load_portfolio_file(write_portfolio(tmp_path))
+
+    assert portfolio.tickers == ("AAA.DE", "BBB.DE")
+    assert portfolio.weights == {"AAA.DE": 0.5, "BBB.DE": 0.5}
+    assert portfolio.tax_config.exemptions == {"AAA.DE": 0.3}
+    assert portfolio.tax_config.non_funds == frozenset({"BBB.DE"})
+    assert portfolio.tax_config.allowance == 0.0
+    assert portfolio.snapshot_path("AAA.DE").name == "aaa.de-1d.json"
+
+    no_tax = load_portfolio_file(write_portfolio(tmp_path, tax=None))
+    assert no_tax.tax_config is None
+
+
+@pytest.mark.parametrize(
+    "assets",
+    [
+        {},
+        {"A": {"weight": 0.7}, "B": {"weight": 0.6}},
+        {"A": {"weight": -0.1}},
+        {"A": {"exemption": 1.2}},
+        {"A": {"fund": False, "exemption": 0.3}},
+        {"A": {"colour": "red"}},
+        {"A": {}, "a": {}},
+    ],
+)
+def test_invalid_portfolio_files_are_rejected(tmp_path, assets):
+    with pytest.raises(ValueError):
+        load_portfolio_file(write_portfolio(tmp_path, assets=assets))
+
+
+def test_refresh_captures_repaired_snapshots_and_writes_the_plan(tmp_path):
+    FakeProvider.calls = []
+    portfolio = load_portfolio_file(write_portfolio(tmp_path))
+
+    report_path, plan = run_refresh(portfolio, provider_factory=FakeProvider, now=lambda: NOW)
+
+    assert FakeProvider.calls == [
+        ("AAA.DE", "1y", "1d", True),
+        ("BBB.DE", "1y", "1d", True),
+    ]
+    assert portfolio.snapshot_path("AAA.DE").exists()
+    assert report_path == tmp_path / "reports" / "rebalance-2026-12-09.json"
+    report = load_rebalance_report(report_path)
+    assert report["orders_submitted"] is False
+    # 70/30 against 50/50: sell 20 AAA, buy BBB with the proceeds after tax.
+    assert [(o["side"], o["asset"]) for o in report["orders"]] == [
+        ("SELL", "AAA.DE"), ("BUY", "BBB.DE"),
+    ]
+    assert plan.orders[0].estimated_tax > 0
+    assert not plan.stale
+
+
+def test_refresh_command_without_capture_uses_existing_snapshots(tmp_path, capsys):
+    path = write_portfolio(tmp_path)
+    run_refresh(load_portfolio_file(path), provider_factory=FakeProvider, now=lambda: NOW)
+
+    assert main(["refresh", "--portfolio", str(path), "--no-capture"]) == 0
+    printed = capsys.readouterr().out
+    assert "Portfolio: test" in printed and "NOT submitted" in printed
+
+    with pytest.raises(SystemExit):
+        main(["refresh", "--portfolio", str(tmp_path / "missing.json")])

@@ -1,0 +1,18 @@
+{
+  "name": "UCITS, sechs Anlageklassen, gleich gewichtet",
+  "assets": {
+    "IUSA.DE": {"weight": 0.1667, "exemption": 0.3},
+    "EXSA.DE": {"weight": 0.1667, "exemption": 0.3},
+    "IQQE.DE": {"weight": 0.1667, "exemption": 0.3},
+    "IBCL.DE": {"weight": 0.1667, "exemption": 0.0},
+    "4GLD.DE": {"weight": 0.1666, "fund": false},
+    "EXH1.DE": {"weight": 0.1666, "exemption": 0.3}
+  },
+  "rule": {"band": 0.03, "every_days": 365, "sells": true},
+  "costs": {"fee_rate": 0.0, "slippage_rate": 0.001},
+  "tax": {"allowance": 1000.0},
+  "history": "2y",
+  "data_dir": "data/backtests/portfolio",
+  "holdings_file": "holdings.json",
+  "report_dir": "reports/rebalance"
+}
