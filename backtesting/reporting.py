@@ -22,6 +22,7 @@ from backtesting.optimization import (
     OptimizationResult,
 )
 from backtesting.portfolio import PortfolioConfig, PortfolioResult, PortfolioRun
+from backtesting.rebalance import Holdings, RebalancePlan
 from backtesting.signals import SignalReport
 from backtesting.snapshots import HistoricalDataSnapshot, snapshot_checksum
 from backtesting.strategies import (
@@ -46,6 +47,7 @@ COMPARISON_REPORT_TYPE = "strategy_comparison"
 PORTFOLIO_REPORT_TYPE = "portfolio_backtest"
 SIGNAL_REPORT_TYPE = "portfolio_signals"
 BOOTSTRAP_REPORT_TYPE = "portfolio_bootstrap"
+REBALANCE_REPORT_TYPE = "rebalance_plan"
 
 
 class BacktestReportError(ValueError):
@@ -359,8 +361,13 @@ def save_portfolio_report(
     generated_at: datetime | None = None,
     signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
     tax_config: TaxConfig | None = None,
+    always_invested: bool = False,
 ) -> Path:
-    """Persist a portfolio backtest with its always-invested benchmark."""
+    """Persist a portfolio backtest with its always-invested benchmark.
+
+    With ``always_invested`` the strategy was the always-invested portfolio
+    with a stop; ``strategy_config`` is then recorded but was not used.
+    """
     if tax_config is not None and not isinstance(tax_config, TaxConfig):
         raise TypeError("tax_config must be a TaxConfig.")
     if not isinstance(result, PortfolioResult):
@@ -396,7 +403,10 @@ def save_portfolio_report(
             "rebalance_bars": portfolio_config.rebalance_bars,
             "rebalance_tolerance": portfolio_config.rebalance_tolerance,
             "warmup_bars": result.warmup_bars,
+            "trailing_stop": portfolio_config.trailing_stop,
+            "stop_cooldown_bars": portfolio_config.stop_cooldown_bars,
         },
+        "always_invested_strategy": always_invested,
         "backtest_config": _backtest_config_to_dict(backtest_config),
         "tax_config": (
             None
@@ -492,6 +502,109 @@ def save_bootstrap_report(
     }
     document = {**payload, "checksum_sha256": _checksum(payload)}
     return _write_text(path, _canonical_json(document) + "\n")
+
+
+def save_rebalance_report(
+    path: str | Path,
+    *,
+    snapshots: Mapping[str, HistoricalDataSnapshot],
+    plan: RebalancePlan,
+    holdings: Holdings,
+    weights: Mapping[str, float],
+    backtest_config: BacktestConfig,
+    tax_config: TaxConfig | None = None,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a read-only rebalancing plan; no order is submitted."""
+    if not isinstance(plan, RebalancePlan):
+        raise TypeError("plan must be a RebalancePlan.")
+    assets = [row.asset for row in plan.rows]
+    if set(snapshots) != set(assets):
+        raise ValueError("snapshots must name exactly the plan's assets.")
+    generated_at = generated_at or datetime.now(timezone.utc)
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": REBALANCE_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "orders_submitted": False,
+        "as_of": plan.as_of.isoformat(),
+        "stale": plan.stale,
+        "snapshots": {asset: _snapshot_to_dict(snapshots[asset]) for asset in assets},
+        "weights": dict(weights),
+        "rule": {
+            "band": plan.rule.band,
+            "every_days": plan.rule.every_days,
+            "sells": plan.rule.sells,
+        },
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "tax_config": None
+        if tax_config is None
+        else {
+            "rate": tax_config.rate,
+            "allowance": tax_config.allowance,
+            "default_exemption": tax_config.default_exemption,
+            "exemptions": dict(tax_config.exemptions),
+        },
+        "holdings": {
+            "cash": holdings.cash,
+            "last_rebalance": (
+                holdings.last_rebalance.isoformat() if holdings.last_rebalance else None
+            ),
+            "allowance_used": holdings.allowance_used,
+            "loss_pot": holdings.loss_pot,
+            "lots": {
+                asset: [
+                    {
+                        "quantity": lot.quantity,
+                        "unit_cost": lot.unit_cost,
+                        "bought": lot.bought.isoformat() if lot.bought else None,
+                    }
+                    for lot in lots
+                ]
+                for asset, lots in holdings.lots.items()
+            },
+        },
+        "equity": plan.equity,
+        "due": plan.due,
+        "reason": plan.reason,
+        "rows": [
+            {
+                "asset": row.asset,
+                "quantity": row.quantity,
+                "price": row.price,
+                "value": row.value,
+                "weight": row.weight,
+                "target_weight": row.target_weight,
+                "deviation": row.deviation,
+                "unrealised_gain": row.unrealised_gain,
+            }
+            for row in plan.rows
+        ],
+        "orders": [
+            {
+                "side": order.side,
+                "asset": order.asset,
+                "quantity": order.quantity,
+                "price": order.price,
+                "notional": order.notional,
+                "fee": order.fee,
+                "estimated_tax": order.estimated_tax,
+            }
+            for order in plan.orders
+        ],
+        "estimated_tax": plan.estimated_tax,
+        "cash_after": plan.cash_after,
+    }
+    document = {**payload, "checksum_sha256": _checksum(payload)}
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_rebalance_report(path: str | Path) -> dict[str, Any]:
+    """Load a rebalancing plan only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Rebalance report")
+    if payload.get("report_type") != REBALANCE_REPORT_TYPE:
+        raise BacktestReportError("Rebalance report has an unexpected report type.")
+    return payload
 
 
 def load_bootstrap_report(path: str | Path) -> dict[str, Any]:

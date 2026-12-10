@@ -24,10 +24,9 @@ alles bleibt uncommittet auf `claude/roadmap-next-stages`.
 **Später am 2026-12-09:** Stage 1 und 2 committet (`450bad4`). Stage 3
 umgesetzt und ausgewertet, uncommittet.
 
-**2026-12-10:** Stage 3 und 3b in `main` gemergt (PR #4). Auf
-`claude/tax-aware-rebalancing`: Abgleich mit dem Live-Bot
-(`docs/LIVE_BOT_REVIEW.md`) und Stage 5 (Vorabpauschale, Rebalancing nach
-Steuern), uncommittet.
+**2026-12-10:** Stage 3 und 3b in `main` gemergt (PR #4), Live-Bot-Abgleich
+und Stage 5 ebenfalls (PR #5). Auf `claude/stops-and-rebalance-report`:
+Stage 6 (Not-Stop) und Stage 7 (Rebalancing-Report), PR offen.
 
 ## Vorbereitung
 
@@ -153,7 +152,7 @@ Steuer auf: Der Abstand wächst auf 2,0 Punkte nach Endverkauf und
 verschwindet ganz. Es bleibt nur der flachere schlechteste Verlauf,
 und auch der ist nach Steuern nicht mehr signifikant.
 
-## Abgleich mit dem Live-Bot (erledigt, uncommittet)
+## Abgleich mit dem Live-Bot (erledigt)
 
 Bericht: `docs/LIVE_BOT_REVIEW.md`. Kurz: Der Bot entscheidet per
 LLM-Agenten über eine Einzelaktie im 5-Minuten-Takt mit 5-%-Stop. Die
@@ -162,7 +161,7 @@ Stop schnitten durchweg schlechter ab. Die LLM-Entscheidung selbst lässt
 sich nicht sauber backtesten. Die Sicherheitsmechanismen sind gut und
 bleiben. Vorschläge stehen im Bericht; nichts davon ist umgesetzt.
 
-## Stage 5: Rebalancing nach Steuern (erledigt, uncommittet)
+## Stage 5: Rebalancing nach Steuern (erledigt)
 
 - [x] Vorabpauschale im Steuermodell: Basiszins 2018–2025 laut BMF,
   70 %, Kürzung um 1/12 je vollem Monat vor einem Kauf im Jahr, gedeckelt
@@ -198,6 +197,55 @@ kleinerem Drawdown. Zwischen jährlich, Band 5 und „jährlich, nur ab
 3 Punkten Abweichung“ ist kein belastbarer Unterschied; alle drei sind gut.
 Gar nicht umschichten bringt keinen zusätzlichen Vorteil und lässt die
 Gewichte frei driften. Die Vorabpauschale ändert die Rangfolge nicht.
+
+## Stage 6: Not-Stop für das immer investierte Portfolio (erledigt)
+
+- [x] Portfolio-Backtest: Trailing-Stop (folgt dem höchsten Schlusskurs
+  seit dem Einstieg, wirkt ab dem nächsten Tag), Sperrfrist nach einem
+  Stop (`--stop-cooldown-bars`) und `--always-invested`, das das immer
+  investierte Portfolio mit Stop gegen dasselbe ohne Stop testet. Vier neue
+  Tests.
+- [x] Auswertung: sechs US-ETFs in EUR, 10/2005–11/2026, 100.000 €,
+  jährliches Rebalancing ab 3 Punkten Abweichung, mit Steuer und
+  Vorabpauschale, Rendite nach Endverkauf:
+
+| Stop | Art | Sperrfrist | p. a. | max. DD | Sharpe | Stops |
+|---|---|---:|---:|---:|---:|---:|
+| keiner | – | – | **7,7 %** | 27,5 % | 0,60 | 0 |
+| 5 % | ab Einstand | 0 | 7,7 % | 26,3 % | 0,60 | 39 |
+| 5 % | Trailing | 0 / 21 / 63 | 0,5–1,9 % | 11–45 % | 0,11–0,33 | 315–1266 |
+| 10 % | Trailing | 0 / 21 / 63 | 3,8–5,2 % | 22–35 % | 0,42–0,47 | 160–341 |
+| 15 % | Trailing | 0 / 21 / 63 | 3,9–5,8 % | 29–37 % | 0,39–0,45 | 93–149 |
+| 20 % | Trailing | 0 / 21 / 63 | 5,8–6,3 % | 23–34 % | 0,49–0,52 | 51–75 |
+| 25 % | Trailing | 0 / 21 / 63 | 6,3–7,2 % | 24–29 % | 0,53–0,56 | 31–42 |
+| 10–25 % | ab Einstand | 0 | 7,6–7,8 % | 27–30 % | 0,60–0,61 | 4–16 |
+
+Bootstrap Trailing-Stop gegen ohne Stop: Rendite −1,2 bis −3,3 Punkte,
+schlechter in 97–100 % der Stichproben; der Drawdown ist in keiner Variante
+belastbar kleiner.
+
+**Antwort:** Kein Stop. Trailing-Stops kosten bei jeder Weite 0,5 bis
+6 Prozentpunkte pro Jahr, weil sie nach Rücksetzern verkaufen und teurer
+zurückkaufen, und versteuern dabei Gewinne. Stops ab dem Einstandskurs
+lösen bei einem lange gehaltenen Portfolio kaum noch aus und ändern
+dadurch fast nichts. Für ein gestreutes, immer investiertes Portfolio ist
+die Streuung selbst der Schutz.
+
+## Stage 7: Rebalancing-Report (erledigt)
+
+- [x] `backtesting/rebalance.py` und `python -m backtesting.cli rebalance`:
+  Bestand von Hand als JSON (Cash, Kauf-Lots mit Stückzahl, Einstand und
+  Datum, letztes Rebalancing, genutzter Freibetrag, Verlusttopf),
+  Schlusskurse aus geprüften Snapshots.
+- [x] Regel aus Stage 5: fällig nach `--every-days` (Standard 365), dann
+  nur Titel mit mehr als `--band` (Standard 3 Punkte) Abweichung zurück
+  aufs Ziel; `--no-sells` kauft nur mit Cash nach.
+- [x] Geschätzte Orders zum letzten Schlusskurs mit Gebühren, Slippage
+  und Steuer je Verkauf (FIFO, Teilfreistellung, Rest-Freibetrag,
+  Verlusttopf). Käufe werden auf das verfügbare Geld gekürzt.
+- [x] Read-only: kein Broker, keine Zugangsdaten, `orders_submitted: false`
+  im verifizierten Report. Acht neue Tests, darunter einer, der
+  Broker-Imports im Modul ausschließt.
 
 ## Stage 4: Momentum-Rotation (zurückgestellt)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
 import sys
 from datetime import datetime, timezone
@@ -36,7 +37,7 @@ from backtesting.reporting import (
 )
 from backtesting.portfolio import PortfolioConfig
 from backtesting.service import BacktestService
-from backtesting.signals import build_signal_report
+from backtesting.signals import STALE_AFTER_DAYS, build_signal_report
 from backtesting.snapshots import (
     HistoricalDataMetadata,
     HistoricalDataSnapshot,
@@ -71,6 +72,7 @@ PORTFOLIO_COMMAND = "portfolio"
 SIGNALS_COMMAND = "signals"
 CONVERT_COMMAND = "convert-currency"
 BOOTSTRAP_COMMAND = "bootstrap"
+REBALANCE_COMMAND = "rebalance"
 
 
 class HistoricalDataProvider(Protocol):
@@ -846,6 +848,25 @@ def build_portfolio_parser() -> argparse.ArgumentParser:
         type=int,
         help="Bars that only feed the indicators (default: strategy lookback).",
     )
+    parser.add_argument(
+        "--always-invested",
+        action="store_true",
+        help=(
+            "Use the always-invested portfolio with --stop-loss-pct as the "
+            "strategy instead of the strategy's signals (to test stops)."
+        ),
+    )
+    parser.add_argument(
+        "--trailing-stop",
+        action="store_true",
+        help="Let the stop follow the highest close since entry.",
+    )
+    parser.add_argument(
+        "--stop-cooldown-bars",
+        type=int,
+        default=0,
+        help="Bars to wait after a stop before buying the asset again.",
+    )
     _add_signal_snapshot_argument(parser)
     _add_tax_arguments(parser)
     _add_memory_argument(parser)
@@ -934,6 +955,8 @@ def _portfolio_config(args: argparse.Namespace) -> PortfolioConfig:
         rebalance_bars=args.rebalance_bars or None,
         rebalance_tolerance=args.rebalance_tolerance,
         warmup_bars=args.warmup_bars,
+        trailing_stop=getattr(args, "trailing_stop", False),
+        stop_cooldown_bars=getattr(args, "stop_cooldown_bars", 0),
     )
 
 
@@ -977,6 +1000,7 @@ async def run_portfolio_cli(
             metadata=_task_metadata(args),
             signal_snapshots=signal_snapshots,
             tax_config=tax_config,
+            always_invested=args.always_invested,
         )
         result = await _wait_with_resource_hint(
             orchestrator,
@@ -995,6 +1019,7 @@ async def run_portfolio_cli(
             backtest_config=backtest_config,
             signal_snapshots=signal_snapshots,
             tax_config=tax_config,
+            always_invested=args.always_invested,
         )
         return path, result
     finally:
@@ -1220,6 +1245,177 @@ def format_signals(report) -> str:
                 "Waiting for a new BUY signal after a stop (not held, no entry): "
                 + ", ".join(report.awaiting_buy)
             )
+    lines.append("Read-only report: nothing was sent to a broker.")
+    return "\n".join(lines)
+
+
+def build_rebalance_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli rebalance",
+        description=(
+            "Plan the rebalancing of an always-invested portfolio from "
+            "holdings typed into a JSON file and the last common close of "
+            "verified snapshots. Read-only: no broker is contacted and no "
+            "order is submitted."
+        ),
+    )
+    parser.add_argument(
+        "--snapshots",
+        required=True,
+        type=_path_list,
+        help="Comma-separated .json/.csv snapshots, one per asset.",
+    )
+    parser.add_argument(
+        "--holdings-file",
+        type=Path,
+        required=True,
+        help=(
+            'JSON: {"cash": 0, "last_rebalance": "2025-12-15", '
+            '"allowance_used": 0, "loss_pot": 0, "lots": {"SPY-EUR": '
+            '[{"quantity": 10, "unit_cost": 450.0, "bought": "2023-02-01"}]}}'
+        ),
+    )
+    parser.add_argument(
+        "--weights",
+        type=_weights,
+        help="Target weights as TICKER=WEIGHT pairs (default: equal weights).",
+    )
+    parser.add_argument(
+        "--band",
+        type=float,
+        default=0.03,
+        help="Only trade assets that deviate more than this share of the equity.",
+    )
+    parser.add_argument(
+        "--every-days",
+        type=int,
+        default=365,
+        help="Days between rebalances (0: whenever an asset leaves the band).",
+    )
+    parser.add_argument(
+        "--no-sells",
+        action="store_true",
+        help="Only use cash to buy underweight assets; sell nothing.",
+    )
+    parser.add_argument("--fee-rate", type=float, default=0.001)
+    parser.add_argument("--slippage-rate", type=float, default=0.0005)
+    _add_tax_arguments(parser)
+    parser.add_argument("--report", type=Path, help="Optional output path.")
+    return parser
+
+
+def load_holdings(path: Path):
+    """Read holdings typed in by hand; see ``build_rebalance_parser``."""
+    from datetime import date as date_type
+
+    from backtesting.rebalance import Holdings, Lot
+
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read holdings file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("The holdings file must contain a JSON object.")
+
+    def day(value):
+        return None if value in (None, "") else date_type.fromisoformat(value)
+
+    try:
+        lots = {
+            asset.strip().upper(): [
+                Lot(
+                    quantity=float(lot["quantity"]),
+                    unit_cost=float(lot["unit_cost"]),
+                    bought=day(lot.get("bought")),
+                )
+                for lot in asset_lots
+            ]
+            for asset, asset_lots in (data.get("lots") or {}).items()
+        }
+        return Holdings(
+            cash=float(data.get("cash", 0.0)),
+            lots=lots,
+            last_rebalance=day(data.get("last_rebalance")),
+            allowance_used=float(data.get("allowance_used", 0.0)),
+            loss_pot=float(data.get("loss_pot", 0.0)),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(f"Invalid holdings file {path}: {exc}") from exc
+
+
+def run_rebalance_cli(args: argparse.Namespace):
+    """Return (report path or None, plan)."""
+    from backtesting.rebalance import RebalanceRule, build_rebalance_plan
+    from backtesting.reporting import save_rebalance_report
+
+    snapshots = {}
+    for path in args.snapshots:
+        snapshot = load_snapshot(path)
+        asset = snapshot.metadata.ticker.upper()
+        if asset in snapshots:
+            raise ValueError(f"Two snapshots are for {asset}.")
+        snapshots[asset] = snapshot
+    holdings = load_holdings(args.holdings_file)
+    weights = PortfolioConfig(weights=args.weights).target_weights(tuple(snapshots))
+    backtest_config = BacktestConfig(
+        fee_rate=args.fee_rate, slippage_rate=args.slippage_rate
+    )
+    tax_config = _tax_config(args)
+    plan = build_rebalance_plan(
+        {asset: snapshot.bars for asset, snapshot in snapshots.items()},
+        holdings,
+        weights,
+        RebalanceRule(band=args.band, every_days=args.every_days, sells=not args.no_sells),
+        backtest_config,
+        tax_config,
+    )
+    path = None
+    if args.report is not None:
+        path = save_rebalance_report(
+            args.report,
+            snapshots=snapshots,
+            plan=plan,
+            holdings=holdings,
+            weights=weights,
+            backtest_config=backtest_config,
+            tax_config=tax_config,
+        )
+    return path, plan
+
+
+def format_rebalance(plan) -> str:
+    lines = [
+        f"Rebalancing plan as of {plan.as_of.date()} "
+        f"(band {plan.rule.band:.1%}, every {plan.rule.every_days} days"
+        f"{', no sells' if not plan.rule.sells else ''}).",
+    ]
+    if plan.stale:
+        lines.append(
+            f"WARNING: the data is older than {STALE_AFTER_DAYS} days; capture fresh snapshots."
+        )
+    lines.append(
+        f"{'asset':10s} {'quantity':>12s} {'close':>10s} {'value':>12s} "
+        f"{'weight %':>9s} {'target %':>9s} {'dev pts':>8s} {'unreal.':>11s}"
+    )
+    for row in plan.rows:
+        lines.append(
+            f"{row.asset:10s} {row.quantity:12.4f} {row.price:10.2f} {row.value:12,.2f} "
+            f"{row.weight * 100:9.1f} {row.target_weight * 100:9.1f} "
+            f"{row.deviation * 100:+8.1f} {row.unrealised_gain:11,.2f}"
+        )
+    lines.append(f"Cash {plan.cash:,.2f} | equity {plan.equity:,.2f}")
+    lines.append(plan.reason)
+    if plan.orders:
+        lines.append("Estimated orders (at the last close, NOT submitted):")
+        for order in plan.orders:
+            tax = f", est. tax {order.estimated_tax:,.2f}" if order.estimated_tax else ""
+            lines.append(
+                f"  {order.side:4s} {order.asset:10s} {order.quantity:12.4f} ~ "
+                f"{order.notional:12,.2f} (fee {order.fee:,.2f}{tax})"
+            )
+        lines.append(
+            f"Estimated tax {plan.estimated_tax:,.2f} | cash after {plan.cash_after:,.2f}"
+        )
     lines.append("Read-only report: nothing was sent to a broker.")
     return "\n".join(lines)
 
@@ -1529,6 +1725,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_signals(report))
         if report_path is not None:
             print(f"Verified signal report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == REBALANCE_COMMAND:
+        rebalance_parser = build_rebalance_parser()
+        rebalance_args = rebalance_parser.parse_args(arguments[1:])
+        try:
+            report_path, plan = run_rebalance_cli(rebalance_args)
+        except (OSError, ValueError, TypeError) as exc:
+            rebalance_parser.error(str(exc))
+        print(format_rebalance(plan))
+        if report_path is not None:
+            print(f"Verified rebalancing report: {report_path}")
         return 0
 
     if arguments and arguments[0] == BOOTSTRAP_COMMAND:

@@ -58,10 +58,12 @@ betrifft, braucht deine ausdrückliche Freigabe.
    Plausibilität prüfen, aber nicht mehr selbst treffen.
 2. **Takt auf einmal täglich** nach Börsenschluss, passend zu den
    Tagesindikatoren und zum Backtest.
-3. **Stop-Regel überdenken:** Ein 5-%-Stop schadete in jedem Test. Eine
-   Alternative wäre ein weiter Not-Stop (etwa 15–25 %) oder gar kein
-   automatischer Stop bei einem gestreuten Portfolio. Vor einer Änderung
-   sollte das als eigene Stage getestet werden.
+3. **Stop-Regel überdenken:** Ein 5-%-Stop schadete in jedem Test. Stage 6
+   der Roadmap hat auch weite Not-Stops getestet: Trailing-Stops von 5 bis
+   25 % kosteten 0,5 bis 6 Prozentpunkte pro Jahr. Für ein gestreutes,
+   immer investiertes Portfolio lautet die Empfehlung daher: kein
+   automatischer Stop. Für die heutige Einzelaktie gilt das nicht
+   automatisch, sie ist aber ohnehin nicht die empfohlene Anlage.
 4. **Bereinigte Kurse** für die Indikatoren, wie im Backtest.
 5. **Unverändert lassen:** `DRY_RUN`-Sperre, `MAX_ORDER_VALUE`,
    `MAX_POSITION_VALUE` und die Stop-Prüfung vor Nachkäufen.

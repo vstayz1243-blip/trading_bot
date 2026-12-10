@@ -19,6 +19,7 @@ from backtesting.taxes import TaxConfig
 from backtesting.portfolio import (
     PortfolioConfig,
     PortfolioResult,
+    run_always_invested,
     run_portfolio_backtest,
 )
 from backtesting.strategies import spec_for_config, spec_for_grid
@@ -141,8 +142,13 @@ def run_portfolio_backtest_task(
     backtest_config: BacktestConfig | None = None,
     signal_bars: Mapping[str, Sequence[OHLCVBar]] | None = None,
     tax_config: TaxConfig | None = None,
+    always_invested: bool = False,
 ) -> PortfolioResult:
-    """Execute a portfolio backtest from a process-safe payload."""
+    """Execute a portfolio backtest from a process-safe payload.
+
+    With ``always_invested`` the strategy is the always-invested portfolio
+    with the configured stop instead of ``strategy_config``'s signals.
+    """
 
     if not isinstance(assets, Mapping) or not assets:
         raise ValueError("assets must be a non-empty mapping of bar tuples.")
@@ -168,6 +174,18 @@ def run_portfolio_backtest_task(
 
     if tax_config is not None and not isinstance(tax_config, TaxConfig):
         raise TypeError("tax_config must be a TaxConfig instance.")
+
+    if not isinstance(always_invested, bool):
+        raise TypeError("always_invested must be a bool.")
+    if always_invested:
+        if signal_bars:
+            raise ValueError("always_invested does not use signal_bars.")
+        return run_always_invested(
+            assets,
+            portfolio_config=portfolio_config,
+            backtest_config=backtest_config,
+            tax_config=tax_config,
+        )
 
     return run_portfolio_backtest(
         assets,
