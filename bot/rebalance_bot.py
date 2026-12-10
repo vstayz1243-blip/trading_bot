@@ -15,7 +15,9 @@ Safety:
   ``max_order_value`` and no buy that lifts a position above
   ``max_position_value``. Orders the limits cut are marked ``LIMITED`` or
   ``BLOCKED`` in the journal.
-- No credentials are read; holdings come from the hand-kept JSON file.
+- Holdings come from the hand-kept JSON file, or with an injected
+  ``holdings_loader`` from Trading 212 through a read-only wrapper
+  (``bot/t212_holdings.py``); this module itself reads no credentials.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from backtesting.cli import run_refresh
-from backtesting.portfolio_file import PortfolioFile, load_portfolio_file
+from backtesting.portfolio_file import load_portfolio_file
 from backtesting.rebalance import RebalancePlan
 from config.risk_limits import RISK_LIMITS, RiskLimits
 from config.settings import SETTINGS
@@ -112,7 +114,8 @@ class RebalanceBot:
         portfolio_path: str | Path,
         run_at: time = DEFAULT_RUN_AT,
         *,
-        refresh: Callable[[PortfolioFile], tuple[Path, RebalancePlan]] = run_refresh,
+        refresh: Callable[..., tuple[Path, RebalancePlan]] = run_refresh,
+        holdings_loader: Callable[[], Any] | None = None,
         limits: RiskLimits = RISK_LIMITS,
         settings: Any = SETTINGS,
         clock: Callable[[], datetime] = datetime.now,
@@ -123,6 +126,7 @@ class RebalanceBot:
         self.portfolio_path = Path(portfolio_path)
         self.run_at = run_at
         self.refresh = refresh
+        self.holdings_loader = holdings_loader
         self.limits = limits
         self.settings = settings
         self.clock = clock
@@ -138,7 +142,10 @@ class RebalanceBot:
         """Refresh data, plan, check limits and write the dry-run journal."""
         self._check_dry_run()
         portfolio = load_portfolio_file(self.portfolio_path)
-        plan_path, plan = self.refresh(portfolio)
+        if self.holdings_loader is not None:
+            plan_path, plan = self.refresh(portfolio, holdings_loader=self.holdings_loader)
+        else:
+            plan_path, plan = self.refresh(portfolio)
         checked = apply_risk_limits(plan, self.limits)
         self._check_dry_run()
 

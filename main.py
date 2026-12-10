@@ -55,9 +55,18 @@ async def main(argv=None):
         await bot.run()
         return
 
+    from backtesting.portfolio_file import load_portfolio_file
     from bot.rebalance_bot import RebalanceBot
 
-    bot = RebalanceBot(args.portfolio, run_at=args.run_at)
+    portfolio = load_portfolio_file(args.portfolio)
+    holdings_loader = None
+    if portfolio.holdings_source == "trading212":
+        from bot.t212_holdings import trading212_holdings_loader
+
+        # Read-only: positions and cash only, through the demo-locked client.
+        holdings_loader = trading212_holdings_loader(portfolio, "credentials.json")
+
+    bot = RebalanceBot(args.portfolio, run_at=args.run_at, holdings_loader=holdings_loader)
     if args.once:
         path = await asyncio.to_thread(bot.run_once)
         print(f"Dry-Run-Journal: {path}")

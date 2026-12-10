@@ -18,8 +18,13 @@ The rule:
 - When due, every asset whose value differs from its target by more than
   ``band`` of the equity is traded back to its target. Smaller deviations
   are left alone.
-- With ``sells=False`` nothing is sold: available cash buys the most
+- With ``sells=False`` nothing is sold: available cash buys the
   underweight assets, which defers tax.
+- A ``contribution`` (savings plan deposit) is added to the cash and buys
+  the underweight assets in proportion to their shortfall, even when the
+  rebalancing is not due; this matches the backtest's savings plan. With
+  ``invest_cash`` the cash already in the account (for example a deposit
+  entered in the holdings file) is invested the same way.
 - Buys are scaled down to the cash available after the sales, their fees
   and their estimated tax, so the plan never borrows.
 """
@@ -136,6 +141,7 @@ class RebalancePlan:
     cash_after: float
     stale: bool
     orders_submitted: bool = False
+    contribution: float = 0.0
 
 
 def build_rebalance_plan(
@@ -147,8 +153,20 @@ def build_rebalance_plan(
     tax_config: TaxConfig | None = None,
     *,
     now: datetime | None = None,
+    contribution: float = 0.0,
+    invest_cash: bool = False,
 ) -> RebalancePlan:
     """Plan the rebalancing at the last common close of ``assets``."""
+    if (
+        isinstance(contribution, bool)
+        or not isinstance(contribution, (int, float))
+        or not contribution >= 0
+        or contribution == float("inf")
+    ):
+        raise ValueError("contribution must be a non-negative number.")
+    contribution = float(contribution)
+    if not isinstance(invest_cash, bool):
+        raise TypeError("invest_cash must be a bool.")
     rule = rule or RebalanceRule()
     backtest_config = backtest_config or BacktestConfig()
     if not isinstance(holdings, Holdings):
@@ -174,7 +192,8 @@ def build_rebalance_plan(
     slippage = backtest_config.slippage_rate
 
     values = {asset: holdings.quantity(asset) * prices[asset] for asset in names}
-    equity = holdings.cash + sum(values.values())
+    start_cash = holdings.cash + contribution
+    equity = start_cash + sum(values.values())
     if equity <= 0:
         raise ValueError("The portfolio has no value to rebalance.")
 
@@ -204,23 +223,27 @@ def build_rebalance_plan(
         else (as_of.date() - holdings.last_rebalance).days
     )
     due = rule.every_days == 0 or days_since is None or days_since >= rule.every_days
-    if not due:
-        reason = (
-            f"Not due: {days_since} days since the last rebalance, "
-            f"the rule waits {rule.every_days}."
-        )
+    not_due_reason = (
+        f"Not due: {days_since} days since the last rebalance, "
+        f"the rule waits {rule.every_days}."
+    )
+    investing = contribution > 0 or (
+        invest_cash and holdings.cash >= MIN_ORDER_NOTIONAL
+    )
+    if not due and not investing:
         return RebalancePlan(
-            as_of, equity, holdings.cash, False, reason, rule, tuple(rows), (),
+            as_of, equity, holdings.cash, False, not_due_reason, rule, tuple(rows), (),
             0.0, holdings.cash, stale,
         )
 
-    account = _tax_account(holdings, tax_config, as_of)
+    selling = due and rule.sells
+    account = _tax_account(holdings, tax_config, as_of) if selling else None
     drifted = [row for row in rows if abs(row.deviation) > rule.band]
     orders: list[PlannedOrder] = []
-    cash = holdings.cash
+    cash = start_cash
     total_tax = 0.0
 
-    if rule.sells:
+    if selling:
         for row in drifted:
             if row.deviation <= 0:
                 continue
@@ -236,21 +259,16 @@ def build_rebalance_plan(
             orders.append(PlannedOrder("SELL", row.asset, quantity, price, notional, fee, tax))
 
     budget = max(cash, 0.0)
-    if rule.sells:
-        # Back to target, scaled down to the cash the sales freed.
+    if selling and not investing:
+        # Back to target, only the assets outside the band.
         wanted = {r.asset: -r.deviation * equity for r in drifted if r.deviation < 0}
-        needed = sum(amount * (1 + fee_rate) for amount in wanted.values())
-        scale = min(1.0, budget / needed) if needed > 0 else 1.0
-        amounts = {asset: amount * scale for asset, amount in wanted.items()}
     else:
-        # Cash only: fill the largest shortfalls first, whatever the band.
-        amounts = {}
-        for row in sorted(rows, key=lambda r: r.deviation):
-            if row.deviation >= 0:
-                break
-            amount = min(-row.deviation * equity, budget / (1 + fee_rate))
-            amounts[row.asset] = amount
-            budget -= amount * (1 + fee_rate)
+        # Cash (and the deposit) buys every underweight asset, whatever the band.
+        wanted = {r.asset: -r.deviation * equity for r in rows if r.deviation < 0}
+    # Scaled down to the money available, in proportion to the shortfall.
+    needed = sum(amount * (1 + fee_rate) for amount in wanted.values())
+    scale = min(1.0, budget / needed) if needed > 0 else 1.0
+    amounts = {asset: amount * scale for asset, amount in wanted.items()}
     for asset, notional in amounts.items():
         if notional < MIN_ORDER_NOTIONAL:
             continue
@@ -259,7 +277,13 @@ def build_rebalance_plan(
         cash -= notional + fee
         orders.append(PlannedOrder("BUY", asset, notional / price, price, notional, fee, 0.0))
 
-    if not rule.sells:
+    if not due:
+        reason = (
+            f"{not_due_reason} The cash and deposit buy the underweight assets."
+            if orders
+            else f"{not_due_reason} The cash is too small to buy anything."
+        )
+    elif not rule.sells:
         reason = (
             "Due: cash buys the underweight assets; nothing is sold."
             if orders
@@ -278,7 +302,7 @@ def build_rebalance_plan(
         as_of=as_of,
         equity=equity,
         cash=holdings.cash,
-        due=True,
+        due=due,
         reason=reason,
         rule=rule,
         rows=tuple(rows),
@@ -286,6 +310,7 @@ def build_rebalance_plan(
         estimated_tax=total_tax,
         cash_after=cash,
         stale=stale,
+        contribution=contribution,
     )
 
 

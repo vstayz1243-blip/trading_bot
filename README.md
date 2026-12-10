@@ -505,6 +505,15 @@ lower drawdown counts as better). Annual return here uses 252 bars per
 year. The bootstrap can only reshuffle the history it is given: it does not
 invent crises that history lacks.
 
+### Savings plan in the portfolio backtest
+
+`portfolio --contribution 500 --contribution-bars 21` adds 500 every 21 bars
+after the warm-up; on those bars the cash buys the underweight held assets.
+`--no-rebalance-sells` never sells to rebalance, so only deposits steer the
+weights. With contributions the report adds the money-weighted (internal)
+rate of return after the final sale's tax; compare runs by it, because the
+time-based figures include the inflows.
+
 ### Protective stops on the always-invested portfolio
 
 `portfolio --always-invested --stop-loss-pct 0.2` uses the always-invested
@@ -570,6 +579,27 @@ are split equally; `"fund": false` marks a non-fund such as a gold ETC (no
 partial exemption, no Vorabpauschale); without a `"tax"` object no tax is
 estimated. Run it after the close, otherwise the last bar is incomplete.
 Whether Trading 212 offers each instrument is not checked.
+
+Savings plan: `--contribution 500` adds a deposit to the cash; it buys the
+underweight assets in proportion to their shortfall even when the yearly
+rebalancing is not due. With `"invest_cash": true` in the rule (or
+`--invest-cash`) the cash already in the holdings file is invested the same
+way on every run. Both options exist for `rebalance` and `refresh`.
+
+Holdings from Trading 212 (read-only): with `"holdings_source": "trading212"`
+and a `"trading212": "IUSAd_EQ"` ticker for every asset, `main.py` reads the
+positions and available cash through `bot/t212_holdings.py`, a wrapper that
+exposes only the two reading calls. Each position becomes one lot at its
+average price, so the tax estimate is approximate; the allowance used, the
+loss pot and the last rebalance still come from the holdings file. The
+existing client only talks to the Trading 212 demo API, so this reads the
+demo account.
+
+Daily run on macOS: `scripts/rebalance_launchd.sh --print` shows a launchd
+job that runs `main.py --once` on weekdays at 22:30 (`--time HH:MM`),
+`--install` installs it for the current user and `--uninstall` removes it.
+The script refuses a checkout without the rebalancing bot, `portfolio.json`
+or `.venv`. Output goes to `reports/launchd-rebalance.log`.
 
 ### Signal report (read-only)
 

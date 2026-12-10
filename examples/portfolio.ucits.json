@@ -8,7 +8,7 @@
     "4GLD.DE": {"weight": 0.1666, "fund": false},
     "EXH1.DE": {"weight": 0.1666, "exemption": 0.3}
   },
-  "rule": {"band": 0.03, "every_days": 365, "sells": true},
+  "rule": {"band": 0.03, "every_days": 365, "sells": true, "invest_cash": true},
   "costs": {"fee_rate": 0.0, "slippage_rate": 0.001},
   "tax": {"allowance": 1000.0},
   "history": "2y",

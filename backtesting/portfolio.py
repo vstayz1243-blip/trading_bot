@@ -79,6 +79,13 @@ class PortfolioConfig:
     between rebalancing (``None`` never rebalances held positions).
     ``rebalance_tolerance`` skips rebalancing trades smaller than that share
     of the equity. ``warmup_bars`` defaults to the strategy's lookback.
+
+    ``contribution`` adds that much cash every ``contribution_bars`` bars
+    after the warm-up (a savings plan); on those bars the cash buys the
+    underweight held assets, whatever the band. With ``rebalance_sells=False``
+    rebalancing never sells: only cash buys underweight assets. With
+    contributions, compare runs by ``money_weighted_return_pct``; the
+    time-based figures include the inflows.
     """
 
     weights: Mapping[str, float] | None = None
@@ -87,6 +94,9 @@ class PortfolioConfig:
     warmup_bars: int | None = None
     trailing_stop: bool = False
     stop_cooldown_bars: int = 0
+    contribution: float = 0.0
+    contribution_bars: int = 21
+    rebalance_sells: bool = True
 
     def __post_init__(self) -> None:
         if self.weights is not None:
@@ -137,6 +147,22 @@ class PortfolioConfig:
         ):
             raise ValueError("stop_cooldown_bars must be a non-negative integer.")
 
+        if (
+            isinstance(self.contribution, bool)
+            or not isinstance(self.contribution, (int, float))
+            or not math.isfinite(self.contribution)
+            or self.contribution < 0
+        ):
+            raise ValueError("contribution must be a non-negative number.")
+        if (
+            isinstance(self.contribution_bars, bool)
+            or not isinstance(self.contribution_bars, int)
+            or self.contribution_bars < 1
+        ):
+            raise ValueError("contribution_bars must be a positive integer.")
+        if not isinstance(self.rebalance_sells, bool):
+            raise TypeError("rebalance_sells must be a bool.")
+
     def target_weights(self, assets: Sequence[str]) -> dict[str, float]:
         if self.weights is None:
             return {asset: 1.0 / len(assets) for asset in assets}
@@ -186,6 +212,10 @@ class PortfolioRun:
     taxes_paid: float = 0.0
     liquidation_tax: float = 0.0
     after_tax_annual_return_pct: float | None = None
+    # Savings plan: cash added during the run, and the yearly return that
+    # accounts for when it came in (after the final sale's tax, if taxed).
+    contributed: float = 0.0
+    money_weighted_return_pct: float | None = None
 
     @property
     def after_tax_final_capital(self) -> float:
@@ -445,6 +475,10 @@ def _simulate(
     fees_paid = 0.0
     equity_curve: list[float] = []
     exposure_curve: list[float] = []
+    contribution = float(portfolio_config.contribution)
+    contribution_bars = portfolio_config.contribution_bars
+    rebalance_sells = portfolio_config.rebalance_sells
+    cash_flows: list[tuple[datetime, float]] = [(timestamps[warmup_bars], initial_capital)]
 
     # Price at the start of the current calendar year, for the Vorabpauschale.
     year_start = {
@@ -478,6 +512,15 @@ def _simulate(
                 )
                 year_start[asset] = year_end
 
+        contribution_day = (
+            contribution > 0
+            and index > warmup_bars
+            and (index - warmup_bars) % contribution_bars == 0
+        )
+        if contribution_day:
+            cash += contribution
+            cash_flows.append((timestamp, contribution))
+
         opens = {asset: bars[index].open for asset, bars in aligned.items()}
         equity_open = cash + sum(liquidation(a, opens[a]) for a in aligned)
         rebalance_day = (
@@ -510,13 +553,15 @@ def _simulate(
                 sells.append((asset, quantities[asset], "signal"))
             elif wanted and not held:
                 buys.append((asset, target, "signal"))
-            elif wanted and held and rebalance_day:
+            elif wanted and held and (rebalance_day or contribution_day):
+                # A deposit buys the underweight assets at once; sales to
+                # rebalance only happen on rebalancing days.
                 difference = target - current
-                if abs(difference) <= tolerance * equity_open:
-                    continue
+                band = tolerance * equity_open
                 if difference < 0:
-                    sells.append((asset, -difference / opens[asset], "rebalance"))
-                else:
+                    if rebalance_day and rebalance_sells and -difference > band:
+                        sells.append((asset, -difference / opens[asset], "rebalance"))
+                elif difference > 0 and (contribution_day or difference > band):
                     buys.append((asset, difference, "rebalance"))
 
         for asset, quantity, reason in sells:
@@ -617,6 +662,13 @@ def _simulate(
             {a: liquidation(a, closes[a]) for a in aligned}, timestamps[-1]
         )
 
+    contributed = sum(amount for _, amount in cash_flows[1:])
+    money_weighted = None
+    if contributed > 0:
+        money_weighted = money_weighted_return(
+            cash_flows, (timestamps[-1], final_capital - liquidation_tax)
+        )
+
     return PortfolioRun(
         initial_capital=initial_capital,
         final_capital=final_capital,
@@ -635,4 +687,39 @@ def _simulate(
         after_tax_annual_return_pct=(
             annualise(final_capital - liquidation_tax) if tax is not None else None
         ),
+        contributed=contributed,
+        money_weighted_return_pct=money_weighted,
     )
+
+
+def money_weighted_return(
+    deposits: Sequence[tuple[datetime, float]], final: tuple[datetime, float]
+) -> float | None:
+    """Yearly internal rate of return in percent, by bisection.
+
+    ``deposits`` are the amounts paid in with their dates, ``final`` the
+    value taken out at the end. Returns None when no rate in (-99 %, +1000 %)
+    balances them.
+    """
+    end, value = final
+    if value <= 0 or not deposits:
+        return None
+    seconds_per_year = 365.25 * 24 * 3600
+
+    def surplus(rate: float) -> float:
+        # Value of the deposits compounded to the end, minus the final value.
+        return sum(
+            amount * (1 + rate) ** ((end - when).total_seconds() / seconds_per_year)
+            for when, amount in deposits
+        ) - value
+
+    low, high = -0.99, 10.0
+    if surplus(low) > 0 or surplus(high) < 0:
+        return None
+    for _ in range(200):
+        middle = (low + high) / 2
+        if surplus(middle) > 0:
+            high = middle
+        else:
+            low = middle
+    return (low + high) / 2 * 100
