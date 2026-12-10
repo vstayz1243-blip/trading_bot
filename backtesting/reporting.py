@@ -406,6 +406,11 @@ def save_portfolio_report(
                 "allowance": tax_config.allowance,
                 "default_exemption": tax_config.default_exemption,
                 "exemptions": dict(tax_config.exemptions),
+                "vorabpauschale": tax_config.vorabpauschale,
+                "base_rates": {
+                    str(year): rate for year, rate in sorted(tax_config.base_rates.items())
+                },
+                "non_funds": sorted(tax_config.non_funds),
             }
         ),
         "start": result.start.isoformat(),

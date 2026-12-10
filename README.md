@@ -467,9 +467,20 @@ earlier in the same year and carries the rest forward. The tax leaves the
 cash account when it is withheld, so the equity curve, drawdown and Sharpe
 ratio are after tax. The output adds the tax a sale of everything at the
 last close would cost and the annual return after it, so tax deferral by
-holding is visible. Not modelled: Vorabpauschale, tax on distributions,
-church tax and special cases such as gold ETCs; fund costs are already in
-fund prices. This is a model for comparing strategies, not tax advice.
+holding is visible. On the first trading day of each year the
+Vorabpauschale for the year before is charged on fund positions (base
+rates 2018–2025, 70 %, prorated for in-year purchases, capped at the
+year's price gain, added to the cost basis); `--tax-non-funds GLD-EUR`
+exempts assets that are not funds, `--tax-no-vorabpauschale` switches it
+off. It is debited from cash even if that briefly leaves the cash account
+negative. Not modelled: tax on distributions, church tax and special cases
+such as the one-year rule for gold ETCs; fund costs are already in fund
+prices. This is a model for comparing strategies, not tax advice.
+
+For tax-aware rebalancing, `--rebalance-bars 1 --rebalance-tolerance 0.05`
+checks daily but only trades an asset whose target differs from its
+holding by more than 5 % of the equity (a band), and `--rebalance-bars 252
+--rebalance-tolerance 0.03` rebalances yearly and skips small deviations.
 
 ### Is the difference real? Block bootstrap
 

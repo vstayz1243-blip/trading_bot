@@ -24,9 +24,10 @@ alles bleibt uncommittet auf `claude/roadmap-next-stages`.
 **Später am 2026-12-09:** Stage 1 und 2 committet (`450bad4`). Stage 3
 umgesetzt und ausgewertet, uncommittet.
 
-**2026-12-10:** Stage 3 committet (`a564fcb`), PR #4 offen. Steuer-Stage
-(3b) umgesetzt und ausgewertet, uncommittet. Danach entscheiden, ob
-Stage 4 sich lohnt.
+**2026-12-10:** Stage 3 und 3b in `main` gemergt (PR #4). Auf
+`claude/tax-aware-rebalancing`: Abgleich mit dem Live-Bot
+(`docs/LIVE_BOT_REVIEW.md`) und Stage 5 (Vorabpauschale, Rebalancing nach
+Steuern), uncommittet.
 
 ## Vorbereitung
 
@@ -106,7 +107,7 @@ deutlich, in EUR knapp. „Trendfilter ja oder nein“ ist damit
 Geschmackssache: Er tauscht etwa 2 Prozentpunkte erwartete Rendite gegen
 einen flacheren schlechtesten Verlauf, nicht gegen eine bessere Strategie.
 
-## Stage 3b: Steuern (erledigt, uncommittet)
+## Stage 3b: Steuern (erledigt)
 
 **Ziel:** Netto-Vergleich für einen Anleger in Deutschland. Ein Modell,
 keine Steuerberatung.
@@ -152,7 +153,57 @@ Steuer auf: Der Abstand wächst auf 2,0 Punkte nach Endverkauf und
 verschwindet ganz. Es bleibt nur der flachere schlechteste Verlauf,
 und auch der ist nach Steuern nicht mehr signifikant.
 
-## Stage 4: Momentum-Rotation (erst nach Stage 2 und 3)
+## Abgleich mit dem Live-Bot (erledigt, uncommittet)
+
+Bericht: `docs/LIVE_BOT_REVIEW.md`. Kurz: Der Bot entscheidet per
+LLM-Agenten über eine Einzelaktie im 5-Minuten-Takt mit 5-%-Stop. Die
+Backtests stützen davon nichts: Einzeltitel, häufiger Handel und der enge
+Stop schnitten durchweg schlechter ab. Die LLM-Entscheidung selbst lässt
+sich nicht sauber backtesten. Die Sicherheitsmechanismen sind gut und
+bleiben. Vorschläge stehen im Bericht; nichts davon ist umgesetzt.
+
+## Stage 5: Rebalancing nach Steuern (erledigt, uncommittet)
+
+- [x] Vorabpauschale im Steuermodell: Basiszins 2018–2025 laut BMF,
+  70 %, Kürzung um 1/12 je vollem Monat vor einem Kauf im Jahr, gedeckelt
+  auf den Kursanstieg des Jahres, erhöht die Anschaffungskosten. Gold
+  (`--tax-non-funds`) ist ausgenommen. Abschaltbar mit
+  `--tax-no-vorabpauschale`. Fünf neue Tests, darunter: ohne Zinsen ist sie
+  nur eine Vorauszahlung, die Summe der Steuern bleibt gleich.
+- [x] Auswertung „immer investiert“, sechs US-ETFs in EUR, 10/2005–11/2026,
+  100.000 €, 1 % Zins, ohne Freibetrag, mit Vorabpauschale. „Band“ heißt:
+  täglich prüfen, nur umschichten, wenn ein Titel mehr als so viele
+  Prozentpunkte vom Zielgewicht abweicht.
+
+| Rebalancing | ohne Steuer | mit Steuer | nach Endverkauf | max. DD | Sharpe | Fills |
+|---|---:|---:|---:|---:|---:|---:|
+| monatlich | 8,7 % | 7,4 % | 7,2 % | 29,6 % | 0,54 | 1518 |
+| quartalsweise | 8,6 % | 7,6 % | 7,2 % | 28,6 % | 0,55 | 510 |
+| jährlich | 8,9 % | 8,2 % | 7,7 % | 27,8 % | 0,59 | 132 |
+| Band 3 Punkte | 8,8 % | 8,1 % | 7,5 % | 29,1 % | 0,57 | 90 |
+| Band 5 Punkte | 8,6 % | 8,2 % | 7,5 % | 27,3 % | 0,60 | 34 |
+| Band 8 Punkte | 8,1 % | 7,8 % | 7,1 % | 28,9 % | 0,59 | 15 |
+| jährlich, nur ab 3 Punkten | 8,9 % | **8,4 %** | **7,7 %** | 27,5 % | 0,60 | 42 |
+| nie | 8,3 % | 8,2 % | 7,3 % | 28,7 % | 0,60 | 6 |
+
+Bootstrap gegen monatlich (mit Steuer, ohne Endverkauf): jährlich
++0,8 Punkte p. a. [+0,3; +1,4], Band 5 +0,8 [+0,2; +1,3], beide in 100 %
+der Stichproben besser und signifikant; „nie“ +0,8 [−0,3; +2,0], nicht
+signifikant. 50/200 bleibt mit jeder Regel rund 2 Punkte hinter „immer
+investiert“ (Sharpe besser in 41–43 % der Stichproben).
+
+**Antwort:** Selten umschichten lohnt sich nach Steuern messbar: etwa
+0,8 Prozentpunkte pro Jahr gegenüber monatlich, bei gleichem oder
+kleinerem Drawdown. Zwischen jährlich, Band 5 und „jährlich, nur ab
+3 Punkten Abweichung“ ist kein belastbarer Unterschied; alle drei sind gut.
+Gar nicht umschichten bringt keinen zusätzlichen Vorteil und lässt die
+Gewichte frei driften. Die Vorabpauschale ändert die Rangfolge nicht.
+
+## Stage 4: Momentum-Rotation (zurückgestellt)
+
+Nach Stage 3b und 5 unwahrscheinlich lohnend: Sie handelt monatlich und
+zahlt damit genau die Steuern, die seltenes Umschichten spart.
+
 
 - [ ] Portfolio-Strategie, die Gewichte über Titel hinweg vergibt: monatlich
   die stärksten Anlageklassen der letzten 6–12 Monate, mit absolutem Filter
@@ -160,16 +211,16 @@ und auch der ist nach Steuern nicht mehr signifikant.
 - [ ] Größter Umbau der Liste, weil bisher jeder Titel für sich entscheidet.
 - [ ] Prüfung mit Walk-Forward, Bootstrap, US- und Euro-Daten.
 
-Ob sich der Aufwand lohnt, entscheiden die Ergebnisse aus Stage 2 und 3.
 
 ## Offene Entscheidungen (beim Nutzer)
 
 1. **Handelbarkeit bei Trading 212:** Welche der sechs UCITS-Instrumente
    (IUSA.DE, EXSA.DE, IQQE.DE, IBCL.DE, 4GLD.DE, EXH1.DE) sind verfügbar?
    Nicht geprüft.
-2. **Stop-Regel im Live-Executor:** Soll der 5-%-Stop für einen Trendfolger
-   anders aussehen, etwa als weiter Not-Stop? Keine Änderung ohne
-   ausdrückliche Freigabe.
+2. **Live-Bot:** Welche Vorschläge aus `docs/LIVE_BOT_REVIEW.md` sollen
+   umgesetzt werden (deterministische Regel statt LLM-Entscheidung, Takt,
+   Stop-Regel, bereinigte Kurse)? Keine Änderung ohne ausdrückliche
+   Freigabe.
 3. **Tägliches Signal-Tracking:** Geplanter Lauf des Signal-Reports? Nur mit
    ausdrücklicher Freigabe, weil es eine dauerhafte Einrichtung ist.
 

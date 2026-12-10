@@ -9,6 +9,7 @@ from backtesting.taxes import GERMAN_TAX_RATE, TaxAccount, TaxConfig
 
 DAY = datetime(2024, 3, 1)
 NO_ALLOWANCE = TaxConfig(allowance=0.0)
+NO_VORAB = TaxConfig(allowance=0.0, vorabpauschale=False)
 
 
 def test_german_defaults():
@@ -26,7 +27,7 @@ def test_fifo_takes_the_oldest_lots_first():
     tax = account.sell("A", 15, 450.0, DAY)  # cost 100 + 5 * 20 = 200
 
     assert tax == pytest.approx(250.0 * GERMAN_TAX_RATE)
-    assert account.lots["A"] == [[5, 20.0]]
+    assert account.lots["A"] == [[5, 20.0, None]]
     with pytest.raises(ValueError):
         account.sell("A", 6, 100.0, DAY)
 
@@ -78,7 +79,7 @@ def test_interest_is_taxed_and_liquidation_tax_changes_nothing():
     account.buy("A", 2, 200.0)
 
     assert account.interest(10.0, DAY) == pytest.approx(10.0 * GERMAN_TAX_RATE)
-    before = ({"A": [[2, 100.0]]}, account.taxes_paid)
+    before = ({"A": [[2, 100.0, None]]}, account.taxes_paid)
     assert account.liquidation_tax({"A": 300.0}, DAY) == pytest.approx(
         100.0 * GERMAN_TAX_RATE
     )
@@ -138,7 +139,7 @@ def test_taxes_reduce_the_trading_strategy_and_defer_for_buy_and_hold():
         TREND,
         PortfolioConfig(warmup_bars=40, rebalance_bars=None),
         BacktestConfig(),
-        tax_config=NO_ALLOWANCE,
+        tax_config=NO_VORAB,
     )
     plain = run_portfolio_backtest(
         ASSETS,
@@ -164,3 +165,69 @@ def test_taxes_reduce_the_trading_strategy_and_defer_for_buy_and_hold():
 def test_rejects_a_wrong_tax_config_type():
     with pytest.raises(TypeError):
         run_portfolio_backtest(ASSETS, TREND, CONFIG, tax_config={"rate": 0.25})
+
+
+# --- Vorabpauschale -------------------------------------------------------
+
+
+def test_vorabpauschale_on_a_lot_held_all_year():
+    account = TaxAccount(TaxConfig(allowance=0.0, default_exemption=0.3))
+    account.buy("ETF", 10, 1000.0, datetime(2022, 5, 1))
+
+    tax = account.vorabpauschale("ETF", 2023, 100.0, 120.0, datetime(2024, 1, 2))
+
+    deemed = 10 * 100.0 * 0.0255 * 0.7
+    assert account.deemed_income == pytest.approx(deemed)
+    assert tax == pytest.approx(deemed * 0.7 * GERMAN_TAX_RATE)
+    # The deemed income raises the cost, so the sale does not tax it twice.
+    assert account.lots["ETF"][0][1] == pytest.approx(100.0 + deemed / 10)
+    sale = account.sell("ETF", 10, 1200.0, datetime(2024, 2, 1))
+    assert sale == pytest.approx((200.0 - deemed) * 0.7 * GERMAN_TAX_RATE)
+
+
+def test_vorabpauschale_is_prorated_capped_and_skipped_where_it_does_not_apply():
+    config = TaxConfig(allowance=0.0, non_funds={"GOLD"})
+    account = TaxAccount(config)
+    account.buy("ETF", 10, 1000.0, datetime(2023, 3, 15))  # 10 of 12 months
+    account.buy("LATE", 10, 1000.0, datetime(2024, 1, 5))  # bought after the year
+    account.buy("GOLD", 10, 1000.0, datetime(2022, 1, 5))
+    january = datetime(2024, 1, 2)
+
+    account.vorabpauschale("ETF", 2023, 100.0, 150.0, january)
+    assert account.deemed_income == pytest.approx(10 * 100.0 * 0.0255 * 0.7 * 10 / 12)
+    before = account.deemed_income
+    assert account.vorabpauschale("LATE", 2023, 100.0, 150.0, january) == 0.0
+    assert account.vorabpauschale("GOLD", 2023, 100.0, 150.0, january) == 0.0
+    # Capped at the price gain of the year; nothing when the price fell.
+    assert account.vorabpauschale("ETF", 2024, 100.0, 100.5, january.replace(year=2025)) > 0
+    assert account.deemed_income - before == pytest.approx(10 * 0.5)
+    assert account.vorabpauschale("ETF", 2025, 100.0, 90.0, january.replace(year=2026)) == 0.0
+    # Negative base rate (2021) and switched off: nothing.
+    assert account.vorabpauschale("ETF", 2021, 100.0, 150.0, january) == 0.0
+    off = TaxAccount(NO_VORAB)
+    off.buy("ETF", 10, 1000.0, datetime(2022, 1, 5))
+    assert off.vorabpauschale("ETF", 2023, 100.0, 150.0, january) == 0.0
+
+
+def test_vorabpauschale_in_the_backtest_is_a_prepayment():
+    start = datetime(2022, 6, 1)
+    closes = [100 * 1.0006**i for i in range(900)]
+    assets = {
+        "A": tuple(
+            OHLCVBar(start + timedelta(days=i), c, c * 1.01, c * 0.99, c, 1.0)
+            for i, c in enumerate(closes)
+        )
+    }
+    config = PortfolioConfig(warmup_bars=40, rebalance_bars=None)
+
+    with_vorab = run_portfolio_backtest(assets, TREND, config, tax_config=NO_ALLOWANCE)
+    without = run_portfolio_backtest(assets, TREND, config, tax_config=NO_VORAB)
+
+    held = with_vorab.benchmark
+    assert held.taxes_paid > 0  # charged on 2023-01 and 2024-01 although never sold
+    assert without.benchmark.taxes_paid == 0
+    # Without interest it only moves tax forward: the total stays the same.
+    assert held.taxes_paid + held.liquidation_tax == pytest.approx(
+        without.benchmark.liquidation_tax, rel=1e-9
+    )
+    assert held.final_capital < without.benchmark.final_capital
