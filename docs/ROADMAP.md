@@ -247,7 +247,7 @@ die Streuung selbst der Schutz.
   im verifizierten Report. Acht neue Tests, darunter einer, der
   Broker-Imports im Modul ausschließt.
 
-## Stage 8: Rebalancing im Alltag und Live-Bot-Umbau (erledigt)
+## Stage 8: Rebalancing im Alltag und Live-Bot-Umbau (erledigt, PR #7)
 
 - [x] Portfolio-Datei (`backtesting/portfolio_file.py`): Titel, Gewichte,
   Teilfreistellung, Fonds oder nicht, Regel, Kosten, Steuer, Pfade.
@@ -269,6 +269,48 @@ die Streuung selbst der Schutz.
 Hinweis: Mit den heutigen Limits (500 € pro Order, 1.000 € pro Position)
 kürzt der Bot die Orders eines echten Portfolios stark. Das ist gewollt;
 die Limits bleiben unverändert, bis du anders entscheidest.
+
+## Stage 9: Sparplan, Trading-212-Bestand, täglicher Lauf (erledigt)
+
+- [x] Backtest mit Einzahlungen (`--contribution`, `--contribution-bars`,
+  `--no-rebalance-sells`) und geldgewichteter Rendite nach Steuern. Eine
+  Einzahlung kauft sofort die untergewichteten Titel.
+- [x] Auswertung: sechs US-ETFs in EUR, 10/2005–11/2026, 10.000 € Start
+  plus 500 € alle 21 Handelstage (126.000 € eingezahlt, zusammen 136.000 €),
+  Steuer mit Vorabpauschale, ohne Freibetrag:
+
+| Variante | Steuer während | netto nach Endverkauf | geldgew. p. a. | Verkäufe |
+|---|---:|---:|---:|---:|
+| monatlich zurück aufs Ziel | 35.787 € | 347.168 € | 7,58 % | 607 |
+| **Einzahlungen steuern + jährlich ab 3 Punkten** | 15.596 € | **373.983 €** | **8,15 %** | 9 |
+| nur Einzahlungen steuern, nie verkaufen | 1.656 € | 371.775 € | 8,10 % | 0 |
+| Einzahlungen steuern + jährlich ab 10 Punkten | 5.046 € | 370.842 € | 8,08 % | 1 |
+
+Mit 1.000 € Freibetrag ändern sich die Abstände kaum (8,22 / 8,12 /
+8,11 %, monatlich 7,82 %).
+
+**Antwort:** Mit Sparplan kostet monatliches Umschichten gut einen halben
+Prozentpunkt pro Jahr. Ob man die Einzahlungen allein steuern lässt oder
+zusätzlich jährlich ab 3 Punkten verkauft, macht netto kaum einen
+Unterschied (0,05 Punkte). „Nie verkaufen“ lässt die Gewichte aber stark
+driften: Am Ende lagen Anleihen bei 8,6 % statt 16,7 % und Aktien USA sowie
+Energie bei je 23 %. Empfehlung: Einzahlungen auf die untergewichteten Titel
+lenken und einmal im Jahr ab 3 Punkten Abweichung verkaufen. Ein Bootstrap
+fehlt hier, weil die Einzahlungen die Tagesrenditen verzerren.
+
+- [x] Rebalancing-Plan: `--contribution` und `"invest_cash": true` verteilen
+  eine Einzahlung bzw. vorhandenes Cash auch dann, wenn das Rebalancing
+  nicht fällig ist (UCITS-Vorlage: an).
+- [x] Trading 212 nur lesend (`bot/t212_holdings.py`): Positionen und Cash
+  über einen Wrapper, der nur die zwei Lesemethoden anbietet. Einschränkung:
+  Der vorhandene Client erlaubt nur die Demo-API; das echte Depot ist damit
+  nicht erreichbar. Das zu ändern ist eine Sicherheitsentscheidung beim
+  Nutzer.
+- [x] launchd-Job (`scripts/rebalance_launchd.sh`): `--print`, `--install`,
+  `--uninstall`, prüft den Checkout vor der Installation. Nicht
+  installiert: Der Hauptordner des Repos steht auf einem alten Branch ohne
+  Rebalancing-Bot, und `portfolio.json` fehlt dort noch.
+- [x] 19 neue Tests.
 
 ## Stage 4: Momentum-Rotation (zurückgestellt)
 

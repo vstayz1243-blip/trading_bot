@@ -115,3 +115,33 @@ def test_refresh_command_without_capture_uses_existing_snapshots(tmp_path, capsy
 
     with pytest.raises(SystemExit):
         main(["refresh", "--portfolio", str(tmp_path / "missing.json")])
+
+
+def test_invest_cash_buys_underweight_assets_before_the_rebalancing_is_due(tmp_path):
+    path = write_portfolio(tmp_path, rule={"band": 0.03, "every_days": 365, "invest_cash": True})
+    (tmp_path / "holdings.json").write_text(json.dumps({
+        "cash": 2000,
+        "last_rebalance": "2026-10-01",
+        "lots": {
+            "AAA.DE": [{"quantity": 50, "unit_cost": 80.0}],
+            "BBB.DE": [{"quantity": 60, "unit_cost": 50.0}],
+        },
+    }))
+    portfolio = load_portfolio_file(path)
+    assert portfolio.invest_cash is True
+
+    _, plan = run_refresh(portfolio, provider_factory=FakeProvider, now=lambda: NOW)
+
+    # 5000 A, 3000 B, 2000 cash: the cash goes to B, nothing is sold.
+    assert not plan.due
+    assert [(o.side, o.asset) for o in plan.orders] == [("BUY", "BBB.DE")]
+    assert plan.orders[0].notional == pytest.approx(2000.0)
+
+    _, plan = run_refresh(
+        portfolio, provider_factory=FakeProvider, now=lambda: NOW,
+        invest_cash=False, contribution=0.0,
+    )
+    assert plan.orders == ()
+
+    with pytest.raises(ValueError):
+        load_portfolio_file(write_portfolio(tmp_path, rule={"invest_cash": "yes"}))

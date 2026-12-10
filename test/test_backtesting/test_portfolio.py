@@ -400,6 +400,9 @@ def test_portfolio_cli_writes_a_verified_report(tmp_path, capsys):
         "warmup_bars": 40,
         "trailing_stop": False,
         "stop_cooldown_bars": 0,
+        "contribution": 0.0,
+        "contribution_bars": 21,
+        "rebalance_sells": True,
     }
     assert report["always_invested_strategy"] is False
     assert report["backtest_config"]["cash_rate"] == 0.01
@@ -717,3 +720,73 @@ def test_portfolio_cli_can_test_a_stop_on_the_always_invested_portfolio(tmp_path
     assert result.warmup_bars == 0
     assert any(fill.reason == "stop_loss" for fill in result.strategy.fills)
     assert not any(fill.reason == "stop_loss" for fill in result.benchmark.fills)
+
+
+# --- savings plan ---------------------------------------------------------
+
+
+def test_money_weighted_return_matches_a_known_rate():
+    from backtesting.portfolio import money_weighted_return
+
+    start = datetime(2020, 1, 1)
+    one_year = start + timedelta(days=365.25)
+    assert money_weighted_return([(start, 100.0)], (one_year, 110.0)) == pytest.approx(10.0)
+    # Two deposits of 100, the second after a year; 10 % a year throughout.
+    two_years = start + timedelta(days=2 * 365.25)
+    final = 100.0 * 1.1**2 + 100.0 * 1.1
+    assert money_weighted_return(
+        [(start, 100.0), (one_year, 100.0)], (two_years, final)
+    ) == pytest.approx(10.0)
+    assert money_weighted_return([(start, 100.0)], (one_year, 0.0)) is None
+
+
+def test_contributions_add_cash_on_schedule_and_count_in_the_return():
+    from backtesting.portfolio import run_always_invested
+
+    flat = tuple(
+        OHLCVBar(datetime(2024, 1, 1) + timedelta(days=i), 100.0, 100.0, 100.0, 100.0, 1.0)
+        for i in range(64)
+    )
+    result = run_always_invested(
+        {"A": flat},
+        PortfolioConfig(contribution=1000.0, contribution_bars=21, rebalance_bars=21),
+        BacktestConfig(initial_capital=10_000.0, fee_rate=0.0, slippage_rate=0.0, cash_rate=0.0),
+    )
+
+    run = result.strategy
+    # Bars 21, 42 and 63 after the start bring 3 x 1000.
+    assert run.contributed == pytest.approx(3000.0)
+    assert run.final_capital == pytest.approx(13_000.0)
+    # Flat prices: no gain, whatever the timing.
+    assert run.money_weighted_return_pct == pytest.approx(0.0, abs=1e-6)
+    assert result.benchmark.contributed == pytest.approx(3000.0)
+    # The deposits on rebalancing days are invested at once.
+    assert run.final_quantities["A"] == pytest.approx(130.0)
+
+
+def test_without_rebalance_sells_only_cash_buys_the_underweight_asset():
+    from backtesting.portfolio import run_always_invested
+
+    up = tuple(
+        OHLCVBar(datetime(2024, 1, 1) + timedelta(days=i), p, p, p, p, 1.0)
+        for i, p in enumerate([100.0] * 10 + [200.0] * 33)
+    )
+    flat = tuple(
+        OHLCVBar(b.timestamp, 100.0, 100.0, 100.0, 100.0, 1.0) for b in up
+    )
+    common = dict(rebalance_bars=21, contribution=500.0, contribution_bars=21)
+    costs = BacktestConfig(initial_capital=10_000.0, fee_rate=0.0, slippage_rate=0.0, cash_rate=0.0)
+
+    with_sells = run_always_invested({"A": up, "B": flat}, PortfolioConfig(**common), costs)
+    buy_only = run_always_invested(
+        {"A": up, "B": flat}, PortfolioConfig(rebalance_sells=False, **common), costs
+    )
+
+    assert any(f.side == "SELL" and f.reason == "rebalance" for f in with_sells.strategy.fills)
+    assert not any(f.side == "SELL" for f in buy_only.strategy.fills)
+    rebalance_buys = [f for f in buy_only.strategy.fills if f.reason == "rebalance"]
+    assert rebalance_buys and all(f.asset == "B" for f in rebalance_buys)
+    with pytest.raises(ValueError):
+        PortfolioConfig(contribution=-1.0)
+    with pytest.raises(TypeError):
+        PortfolioConfig(rebalance_sells="no")

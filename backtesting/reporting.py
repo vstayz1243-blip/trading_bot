@@ -405,6 +405,9 @@ def save_portfolio_report(
             "warmup_bars": result.warmup_bars,
             "trailing_stop": portfolio_config.trailing_stop,
             "stop_cooldown_bars": portfolio_config.stop_cooldown_bars,
+            "contribution": portfolio_config.contribution,
+            "contribution_bars": portfolio_config.contribution_bars,
+            "rebalance_sells": portfolio_config.rebalance_sells,
         },
         "always_invested_strategy": always_invested,
         "backtest_config": _backtest_config_to_dict(backtest_config),
@@ -593,6 +596,7 @@ def save_rebalance_report(
             for order in plan.orders
         ],
         "estimated_tax": plan.estimated_tax,
+        "contribution": plan.contribution,
         "cash_after": plan.cash_after,
     }
     document = {**payload, "checksum_sha256": _checksum(payload)}
@@ -742,6 +746,8 @@ def _portfolio_run_to_dict(run: PortfolioRun) -> dict[str, Any]:
         "liquidation_tax": run.liquidation_tax,
         "after_tax_final_capital": run.after_tax_final_capital,
         "after_tax_annual_return_pct": run.after_tax_annual_return_pct,
+        "contributed": run.contributed,
+        "money_weighted_return_pct": run.money_weighted_return_pct,
         "fill_count": len(run.fills),
         "final_quantities": dict(run.final_quantities),
         "fills": [

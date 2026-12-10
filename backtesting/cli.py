@@ -7,7 +7,7 @@ import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 from backtesting.taxes import GERMAN_ALLOWANCE, GERMAN_TAX_RATE, TaxConfig
 from backtesting.models import (
@@ -868,6 +868,18 @@ def build_portfolio_parser() -> argparse.ArgumentParser:
         default=0,
         help="Bars to wait after a stop before buying the asset again.",
     )
+    parser.add_argument(
+        "--contribution",
+        type=float,
+        default=0.0,
+        help="Cash added every --contribution-bars bars (savings plan).",
+    )
+    parser.add_argument("--contribution-bars", type=int, default=21)
+    parser.add_argument(
+        "--no-rebalance-sells",
+        action="store_true",
+        help="Rebalance only by buying with cash; never sell to rebalance.",
+    )
     _add_signal_snapshot_argument(parser)
     _add_tax_arguments(parser)
     _add_memory_argument(parser)
@@ -958,6 +970,9 @@ def _portfolio_config(args: argparse.Namespace) -> PortfolioConfig:
         warmup_bars=args.warmup_bars,
         trailing_stop=getattr(args, "trailing_stop", False),
         stop_cooldown_bars=getattr(args, "stop_cooldown_bars", 0),
+        contribution=getattr(args, "contribution", 0.0),
+        contribution_bars=getattr(args, "contribution_bars", 21),
+        rebalance_sells=not getattr(args, "no_rebalance_sells", False),
     )
 
 
@@ -1063,6 +1078,20 @@ def format_portfolio(result) -> str:
         lines.append(
             "Taxes paid are already out of the equity curve; 'tax on sale' is "
             "what selling everything at the last close would add."
+        )
+    if result.strategy.contributed > 0:
+        for name, run in (
+            ("strategy", result.strategy),
+            ("always_invested", result.benchmark),
+        ):
+            mwr = run.money_weighted_return_pct
+            lines.append(
+                f"{name}: contributed {run.contributed:,.2f}, money-weighted "
+                f"return {'n/a' if mwr is None else f'{mwr:.2f} % p.a.'}"
+            )
+        lines.append(
+            "With contributions compare the money-weighted return; the other "
+            "figures include the inflows."
         )
     return "\n".join(lines)
 
@@ -1298,6 +1327,7 @@ def build_rebalance_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only use cash to buy underweight assets; sell nothing.",
     )
+    _add_contribution_arguments(parser)
     parser.add_argument("--fee-rate", type=float, default=0.001)
     parser.add_argument("--slippage-rate", type=float, default=0.0005)
     _add_tax_arguments(parser)
@@ -1337,6 +1367,8 @@ def run_rebalance_cli(args: argparse.Namespace):
         RebalanceRule(band=args.band, every_days=args.every_days, sells=not args.no_sells),
         backtest_config,
         tax_config,
+        contribution=args.contribution,
+        invest_cash=args.invest_cash,
     )
     path = None
     if args.report is not None:
@@ -1350,6 +1382,23 @@ def run_rebalance_cli(args: argparse.Namespace):
             tax_config=tax_config,
         )
     return path, plan
+
+
+def _add_contribution_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--contribution",
+        type=float,
+        default=0.0,
+        help=(
+            "A deposit (savings plan) added to the cash; it buys the "
+            "underweight assets even when the rebalancing is not due."
+        ),
+    )
+    parser.add_argument(
+        "--invest-cash",
+        action="store_true",
+        help="Let the cash already held buy underweight assets on every run.",
+    )
 
 
 def build_refresh_parser() -> argparse.ArgumentParser:
@@ -1367,6 +1416,7 @@ def build_refresh_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use the snapshots already in data_dir instead of downloading.",
     )
+    _add_contribution_arguments(parser)
     return parser
 
 
@@ -1375,6 +1425,9 @@ def run_refresh(
     provider_factory: Callable[[], HistoricalDataProvider] | None = None,
     now: Callable[[], datetime] | None = None,
     capture: bool = True,
+    contribution: float = 0.0,
+    invest_cash: bool | None = None,
+    holdings_loader: Callable[[], Any] | None = None,
 ):
     """Capture the portfolio's snapshots and save its plan.
 
@@ -1412,7 +1465,10 @@ def run_refresh(
             raise ValueError(f"{path} holds {snapshot.metadata.ticker}, not {ticker}.")
         snapshots[ticker] = snapshot
 
-    holdings = load_holdings_file(portfolio.holdings_file)
+    holdings = (
+        holdings_loader() if holdings_loader is not None
+        else load_holdings_file(portfolio.holdings_file)
+    )
     plan = build_rebalance_plan(
         {ticker: snapshot.bars for ticker, snapshot in snapshots.items()},
         holdings,
@@ -1421,6 +1477,8 @@ def run_refresh(
         portfolio.backtest_config,
         portfolio.tax_config,
         now=clock(),
+        contribution=contribution,
+        invest_cash=portfolio.invest_cash if invest_cash is None else invest_cash,
     )
     report_path = portfolio.report_dir / f"rebalance-{plan.as_of.date().isoformat()}.json"
     save_rebalance_report(
@@ -1456,7 +1514,8 @@ def format_rebalance(plan) -> str:
             f"{row.weight * 100:9.1f} {row.target_weight * 100:9.1f} "
             f"{row.deviation * 100:+8.1f} {row.unrealised_gain:11,.2f}"
         )
-    lines.append(f"Cash {plan.cash:,.2f} | equity {plan.equity:,.2f}")
+    deposit = f" + deposit {plan.contribution:,.2f}" if plan.contribution else ""
+    lines.append(f"Cash {plan.cash:,.2f}{deposit} | equity {plan.equity:,.2f}")
     lines.append(plan.reason)
     if plan.orders:
         lines.append("Estimated orders (at the last close, NOT submitted):")
@@ -1787,7 +1846,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         refresh_args = refresh_parser.parse_args(arguments[1:])
         try:
             portfolio = load_portfolio_file(refresh_args.portfolio)
-            report_path, plan = run_refresh(portfolio, capture=not refresh_args.no_capture)
+            report_path, plan = run_refresh(
+                portfolio,
+                capture=not refresh_args.no_capture,
+                contribution=refresh_args.contribution,
+                invest_cash=True if refresh_args.invest_cash else None,
+            )
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             refresh_parser.error(str(exc))
         print(f"Portfolio: {portfolio.name}")

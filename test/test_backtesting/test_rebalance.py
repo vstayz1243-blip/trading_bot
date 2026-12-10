@@ -91,7 +91,7 @@ def test_sales_estimate_tax_with_fifo_allowance_and_partial_exemption():
     assert plan.cash_after == pytest.approx(0.0)
 
 
-def test_cash_only_buys_the_biggest_shortfall_without_selling():
+def test_cash_only_buys_the_underweight_assets_without_selling():
     assets = {"A": bars(100.0), "B": bars(50.0), "C": bars(10.0)}
     weights = {"A": 0.4, "B": 0.4, "C": 0.2}
     held = Holdings(
@@ -104,8 +104,9 @@ def test_cash_only_buys_the_biggest_shortfall_without_selling():
         assets, held, weights, RebalanceRule(sells=False), backtest_config=NO_COSTS, now=NOW
     )
 
-    assert [order.side for order in plan.orders] == ["BUY"]
-    assert plan.orders[0].notional == pytest.approx(1000.0)
+    # Split in proportion to the shortfall: B and C both lack 10 points.
+    assert [(o.side, o.asset) for o in plan.orders] == [("BUY", "B"), ("BUY", "C")]
+    assert [o.notional for o in plan.orders] == [pytest.approx(500.0)] * 2
     assert plan.cash_after == pytest.approx(0.0)
 
 
@@ -206,3 +207,22 @@ def test_rebalance_command_reads_holdings_and_writes_a_verified_report(tmp_path,
     held.write_text("{not json")
     with pytest.raises(SystemExit):
         main(["rebalance", "--snapshots", ",".join(paths), "--holdings-file", str(held)])
+
+
+def test_a_deposit_buys_underweight_assets_even_when_not_due():
+    # 7000 A, 3000 B; a deposit of 1000 lifts the equity to 11000.
+    recent = holdings(last_rebalance=date(2026, 9, 1))
+
+    plan = build_rebalance_plan(
+        ASSETS, recent, WEIGHTS, backtest_config=NO_COSTS, now=NOW, contribution=1000.0
+    )
+
+    assert not plan.due and "deposit" in plan.reason
+    assert [(o.side, o.asset, o.notional) for o in plan.orders] == [
+        ("BUY", "B", pytest.approx(1000.0))
+    ]
+    assert plan.contribution == 1000.0 and plan.cash == 0.0
+    assert plan.equity == pytest.approx(11_000.0)
+    assert plan.cash_after == pytest.approx(0.0)
+    with pytest.raises(ValueError):
+        build_rebalance_plan(ASSETS, recent, WEIGHTS, now=NOW, contribution=-5.0)
