@@ -398,7 +398,10 @@ def test_portfolio_cli_writes_a_verified_report(tmp_path, capsys):
         "rebalance_bars": None,
         "rebalance_tolerance": 0.0,
         "warmup_bars": 40,
+        "trailing_stop": False,
+        "stop_cooldown_bars": 0,
     }
+    assert report["always_invested_strategy"] is False
     assert report["backtest_config"]["cash_rate"] == 0.01
     assert result.assets == ("AAA", "BBB")
     assert "always_invested" in format_portfolio(result)
@@ -617,3 +620,100 @@ def test_portfolio_cli_applies_and_records_the_tax_model(tmp_path):
     args.tax_exemptions = {"ZZZ": 0.3}
     with pytest.raises(ValueError, match="unknown"):
         asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))
+
+
+# --- always invested with a protective stop ------------------------------
+
+
+def rise_and_drop():
+    closes = [100.0 + i * 0.5 for i in range(101)]  # 100 -> 150
+    closes += [150.0 - 3.0 * i for i in range(1, 11)]  # down to 120
+    closes += [120.0 + i for i in range(1, 41)]  # recovers
+    start = datetime(2024, 1, 1)
+    return tuple(
+        OHLCVBar(start + timedelta(days=i), c, c * 1.002, c * 0.998, c, 1.0)
+        for i, c in enumerate(closes)
+    )
+
+
+def test_always_invested_without_stop_equals_its_benchmark():
+    from backtesting.portfolio import run_always_invested
+
+    other = tuple(
+        OHLCVBar(b.timestamp, b.open * 0.5, b.high * 0.5, b.low * 0.5, b.close * 0.5, 1.0)
+        for b in reversed(rise_and_drop())
+    )
+    other = tuple(
+        OHLCVBar(a.timestamp, b.open, b.high, b.low, b.close, 1.0)
+        for a, b in zip(rise_and_drop(), other)
+    )
+    result = run_always_invested({"A": rise_and_drop(), "B": other})
+
+    assert result.strategy == result.benchmark
+    assert result.warmup_bars == 0
+
+
+def test_a_stop_from_entry_never_fires_but_a_trailing_stop_does():
+    from backtesting.portfolio import run_always_invested
+
+    assets = {"A": rise_and_drop()}
+    stop = BacktestConfig(stop_loss_pct=0.1)
+
+    fixed = run_always_invested(assets, PortfolioConfig(), stop)
+    trailing = run_always_invested(assets, PortfolioConfig(trailing_stop=True), stop)
+
+    assert not [f for f in fixed.strategy.fills if f.reason == "stop_loss"]
+    exits = [f for f in trailing.strategy.fills if f.reason == "stop_loss"]
+    assert len(exits) == 1
+    # Highest close 150 -> stop at 135, hit on the way down to 120.
+    assert exits[0].price == pytest.approx(135.0 * (1 - 0.0005))
+    # Without a cooldown it buys again at the next open.
+    entry = next(
+        f for f in trailing.strategy.fills
+        if f.reason == "signal" and f.timestamp > exits[0].timestamp
+    )
+    assert entry.timestamp == exits[0].timestamp + timedelta(days=1)
+
+
+def test_the_cooldown_delays_the_re_entry():
+    from backtesting.portfolio import run_always_invested
+
+    result = run_always_invested(
+        {"A": rise_and_drop()},
+        PortfolioConfig(trailing_stop=True, stop_cooldown_bars=5),
+        BacktestConfig(stop_loss_pct=0.1),
+    )
+
+    exit_fill = next(f for f in result.strategy.fills if f.reason == "stop_loss")
+    entry = next(
+        f for f in result.strategy.fills
+        if f.reason == "signal" and f.timestamp > exit_fill.timestamp
+    )
+    assert entry.timestamp == exit_fill.timestamp + timedelta(days=6)
+    with pytest.raises(ValueError):
+        PortfolioConfig(stop_cooldown_bars=-1)
+    with pytest.raises(TypeError):
+        PortfolioConfig(trailing_stop="yes")
+
+
+def test_portfolio_cli_can_test_a_stop_on_the_always_invested_portfolio(tmp_path):
+    a = save_json_snapshot(snapshot("AAA", wave()), tmp_path / "a.json")
+    b = save_json_snapshot(snapshot("BBB", wave(drift=0.3)), tmp_path / "b.json")
+    args = build_portfolio_parser().parse_args(
+        [
+            "--snapshots", f"{a},{b}",
+            "--report", str(tmp_path / "stop.json"),
+            "--always-invested", "--stop-loss-pct", "0.05",
+            "--trailing-stop", "--stop-cooldown-bars", "5",
+        ]
+    )
+
+    path, result = asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))
+
+    report = load_portfolio_report(path)
+    assert report["always_invested_strategy"] is True
+    assert report["portfolio_config"]["trailing_stop"] is True
+    assert report["portfolio_config"]["stop_cooldown_bars"] == 5
+    assert result.warmup_bars == 0
+    assert any(fill.reason == "stop_loss" for fill in result.strategy.fills)
+    assert not any(fill.reason == "stop_loss" for fill in result.benchmark.fills)

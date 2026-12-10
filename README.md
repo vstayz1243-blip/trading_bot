@@ -505,6 +505,50 @@ lower drawdown counts as better). Annual return here uses 252 bars per
 year. The bootstrap can only reshuffle the history it is given: it does not
 invent crises that history lacks.
 
+### Protective stops on the always-invested portfolio
+
+`portfolio --always-invested --stop-loss-pct 0.2` uses the always-invested
+portfolio with a stop as the strategy and compares it with the same
+portfolio without a stop. `--trailing-stop` lets the stop follow the highest
+close since entry (raised after each close, so it acts from the next bar
+on); `--stop-cooldown-bars N` waits N bars after a stop before buying the
+asset again. Both options also apply to strategy runs with a stop.
+
+### Rebalancing plan (read-only)
+
+`rebalance` applies the rule the backtests favour (rebalance once a year,
+and then only assets that drifted out of a band) to holdings typed into a
+JSON file:
+
+```json
+{
+  "cash": 2000,
+  "last_rebalance": "2025-12-15",
+  "allowance_used": 0,
+  "loss_pot": 0,
+  "lots": {
+    "SPY-EUR": [{"quantity": 30, "unit_cost": 380.0, "bought": "2023-03-01"}]
+  }
+}
+```
+
+```bash
+.venv/bin/python -m backtesting.cli rebalance \
+  --snapshots data/backtests/eur/spy-eur-1d.json,data/backtests/eur/tlt-eur-1d.json \
+  --holdings-file my-holdings.json --tax --tax-exemptions SPY-EUR=0.3 \
+  --report reports/rebalance.json
+```
+
+The plan is due after `--every-days` (default 365) since `last_rebalance`;
+then every asset that deviates from its target by more than `--band`
+(default 0.03 of the equity) is traded back to it, sales first. With
+`--tax` each sale shows its estimated tax (FIFO over the lots, partial
+exemption, the allowance left after `allowance_used`, the loss pot).
+`--no-sells` only spends cash on the most underweight assets. Orders are
+estimated at the last common close including fees and slippage, and buys
+are scaled to the money available. Nothing is sent to a broker and no
+credentials are read; keep the holdings file out of Git.
+
 ### Signal report (read-only)
 
 `signals` evaluates the portfolio backtest's decision rule at the last bar

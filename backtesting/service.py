@@ -226,6 +226,7 @@ class BacktestService:
         metadata: Mapping[str, Any] | None = None,
         signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
         tax_config: TaxConfig | None = None,
+        always_invested: bool = False,
     ) -> Task:
         """Submit a portfolio backtest over several verified snapshots.
 
@@ -271,6 +272,8 @@ class BacktestService:
         }
         if tax_config is not None:
             payload["tax_config"] = tax_config
+        if always_invested:
+            payload["always_invested"] = True
         return await self._computing.submit_task(
             TaskType.PORTFOLIO_ANALYSIS,
             payload=payload,

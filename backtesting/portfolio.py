@@ -20,7 +20,12 @@ as in the engine: when a bar's low reaches it the whole position is sold at
 the stop price, or at the open if the bar gaps below it, minus slippage and
 the exit fee. Rebalancing buys do not move the stop. After a stop the asset
 is only bought again on a new BUY signal, as the engine re-enters; the
-always-invested benchmark never uses a stop.
+always-invested benchmark never uses a stop. ``PortfolioConfig`` can make
+the stop trailing (it follows the highest close since entry, set after each
+close so it only acts from the next bar on) and add a cooldown of
+``stop_cooldown_bars`` bars before a stopped asset may be bought again.
+``run_always_invested`` tests such stops on a portfolio that is otherwise
+always invested.
 
 The bars of all assets are aligned to the timestamps they have in common, so
 an asset can only be traded on bars where every asset has a price. The
@@ -80,6 +85,8 @@ class PortfolioConfig:
     rebalance_bars: int | None = 21
     rebalance_tolerance: float = 0.0
     warmup_bars: int | None = None
+    trailing_stop: bool = False
+    stop_cooldown_bars: int = 0
 
     def __post_init__(self) -> None:
         if self.weights is not None:
@@ -120,6 +127,15 @@ class PortfolioConfig:
             or self.warmup_bars < 0
         ):
             raise ValueError("warmup_bars must be a non-negative integer or None.")
+
+        if not isinstance(self.trailing_stop, bool):
+            raise TypeError("trailing_stop must be a bool.")
+        if (
+            isinstance(self.stop_cooldown_bars, bool)
+            or not isinstance(self.stop_cooldown_bars, int)
+            or self.stop_cooldown_bars < 0
+        ):
+            raise ValueError("stop_cooldown_bars must be a non-negative integer.")
 
     def target_weights(self, assets: Sequence[str]) -> dict[str, float]:
         if self.weights is None:
@@ -298,6 +314,58 @@ def run_portfolio_backtest(
     )
 
 
+def run_always_invested(
+    assets: Mapping[str, Sequence[OHLCVBar]],
+    portfolio_config: PortfolioConfig | None = None,
+    backtest_config: BacktestConfig | None = None,
+    tax_config: TaxConfig | None = None,
+) -> PortfolioResult:
+    """The always-invested portfolio with the configured stop as strategy.
+
+    The strategy holds every asset like the benchmark but uses
+    ``backtest_config.stop_loss_pct`` and the stop options of
+    ``portfolio_config``; after a stop (and its cooldown) the asset is
+    bought again. The benchmark is the same portfolio without a stop.
+    ``warmup_bars`` defaults to 0.
+    """
+    portfolio_config = portfolio_config or PortfolioConfig()
+    backtest_config = backtest_config or BacktestConfig()
+    if not isinstance(portfolio_config, PortfolioConfig):
+        raise TypeError("portfolio_config must be a PortfolioConfig.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+    if tax_config is not None and not isinstance(tax_config, TaxConfig):
+        raise TypeError("tax_config must be a TaxConfig.")
+
+    timestamps, aligned = align_bars(assets)
+    names = tuple(aligned)
+    weights = portfolio_config.target_weights(names)
+    warmup_bars = portfolio_config.warmup_bars or 0
+    if warmup_bars >= len(timestamps) - 1:
+        raise ValueError("warmup_bars leaves fewer than two bars to trade.")
+    always = {asset: ["BUY"] * len(timestamps) for asset in names}
+    common = dict(
+        timestamps=timestamps,
+        aligned=aligned,
+        weights=weights,
+        signals=always,
+        warmup_bars=warmup_bars,
+        portfolio_config=portfolio_config,
+        backtest_config=backtest_config,
+        tax_config=tax_config,
+    )
+    return PortfolioResult(
+        assets=names,
+        weights=weights,
+        start=timestamps[warmup_bars],
+        end=timestamps[-1],
+        bars=len(timestamps) - warmup_bars,
+        warmup_bars=warmup_bars,
+        strategy=_simulate(use_stops=True, **common),
+        benchmark=_simulate(use_stops=False, **common),
+    )
+
+
 def proxy_signals(
     strategy,
     proxy_bars: Sequence[OHLCVBar],
@@ -364,6 +432,11 @@ def _simulate(
     stop_prices: dict[str, float | None] = {asset: None for asset in aligned}
     # Set after a stop exit: the asset waits for a new BUY signal.
     stopped = {asset: False for asset in aligned}
+    # Last bar index on which a stopped asset may not be bought again.
+    blocked_until = {asset: -1 for asset in aligned}
+    high_water: dict[str, float] = {asset: 0.0 for asset in aligned}
+    trailing = portfolio_config.trailing_stop
+    cooldown = portfolio_config.stop_cooldown_bars
 
     initial_capital = float(backtest_config.initial_capital)
     cash = initial_capital
@@ -425,6 +498,8 @@ def _simulate(
                     wanted = False
                     if previous_signal == "SELL":
                         stopped[asset] = False
+            if index <= blocked_until[asset]:
+                wanted = False
             held = quantities[asset] > 0
             current = quantities[asset] * opens[asset]
             target = weights[asset] * equity_open if wanted else 0.0
@@ -482,6 +557,7 @@ def _simulate(
                 tax.buy(asset, quantity, notional + fee, timestamp)
             if quantities[asset] == 0 and stop_loss_pct is not None:
                 stop_prices[asset] = price * (1.0 - stop_loss_pct)
+                high_water[asset] = price
             quantities[asset] += quantity
             fills.append(
                 PortfolioFill(timestamp, asset, "BUY", quantity, price, fee, reason)
@@ -506,11 +582,20 @@ def _simulate(
             quantities[asset] = 0.0
             stop_prices[asset] = None
             stopped[asset] = True
+            blocked_until[asset] = index + cooldown
             fills.append(
                 PortfolioFill(timestamp, asset, "SELL", quantity, price, fee, "stop_loss")
             )
 
         closes = {asset: bars[index].close for asset, bars in aligned.items()}
+        if trailing and stop_loss_pct is not None:
+            # Raised after the close, so it only acts from the next bar on.
+            for asset in aligned:
+                if stop_prices[asset] is not None and quantities[asset] > 0:
+                    high_water[asset] = max(high_water[asset], closes[asset])
+                    stop_prices[asset] = max(
+                        stop_prices[asset], high_water[asset] * (1.0 - stop_loss_pct)
+                    )
         holdings = sum(liquidation(a, closes[a]) for a in aligned)
         equity = cash + holdings
         equity_curve.append(equity)
