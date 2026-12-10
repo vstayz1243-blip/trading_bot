@@ -150,7 +150,9 @@ def test_module_does_not_import_broker_or_execution_code():
         if isinstance(node, ast.Import)
         for alias in node.names
     }
-    assert modules <= {"__future__", "collections", "dataclasses", "datetime", "backtesting"}
+    assert modules <= {
+        "__future__", "collections", "dataclasses", "datetime", "json", "pathlib", "backtesting"
+    }
 
 
 def test_rebalance_command_reads_holdings_and_writes_a_verified_report(tmp_path, capsys):

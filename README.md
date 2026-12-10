@@ -549,6 +549,28 @@ estimated at the last common close including fees and slippage, and buys
 are scaled to the money available. Nothing is sent to a broker and no
 credentials are read; keep the holdings file out of Git.
 
+### Portfolio file and daily refresh (read-only)
+
+A portfolio file names the assets, target weights, partial exemptions,
+rebalancing rule, costs and tax options once, so the plan needs one command.
+`examples/portfolio.ucits.json` is a template for six UCITS ETFs on Xetra and
+`examples/holdings.example.json` a template for the holdings. Copy them to
+`portfolio.json` and `holdings.json` in the repository root (both are
+ignored by Git) and enter your real lots:
+
+```bash
+.venv/bin/python -m backtesting.cli refresh --portfolio portfolio.json
+```
+
+`refresh` downloads the last `history` (default `2y`) of daily bars for each
+asset with OHLC repair into `data_dir`, builds the rebalancing plan for
+`holdings_file` and writes it to `report_dir/rebalance-<last close>.json`.
+`--no-capture` reuses the snapshots already in `data_dir`. Weights left out
+are split equally; `"fund": false` marks a non-fund such as a gold ETC (no
+partial exemption, no Vorabpauschale); without a `"tax"` object no tax is
+estimated. Run it after the close, otherwise the last bar is incomplete.
+Whether Trading 212 offers each instrument is not checked.
+
 ### Signal report (read-only)
 
 `signals` evaluates the portfolio backtest's decision rule at the last bar
@@ -645,10 +667,21 @@ The current agent configuration connects to `http://localhost:11434`.
 Start the bot from the repository root:
 
 ```bash
-python main.py
+python main.py --portfolio portfolio.json
 ```
 
-The current entry point uses ticker `AAPL_US_EQ` and a 300-second interval.
+By default `main.py` starts the daily rebalancing bot (`bot/rebalance_bot.py`):
+on weekdays at `--run-at` (default 22:30 local time, after the Xetra close) it
+runs `refresh` for the portfolio file, cuts every planned order to the central
+`RISK_LIMITS` (`max_order_value`, `max_position_value`; cut orders are marked
+`LIMITED` or `BLOCKED`) and writes a dry-run journal
+`<report_dir>/dry-run-<date>.json`. It refuses to run unless `DRY_RUN` is
+True, imports neither the broker client nor the order executor, reads no
+credentials and sends no order. `--once` runs it a single time now.
+
+`python main.py --mode llm` starts the previous LLM-agent bot for one ticker
+(`--ticker`, default `AAPL_US_EQ`; `--interval`, default 300 seconds), also
+DRY_RUN only.
 
 Do not run account-connected scripts unless you understand which API endpoints they call. Distinguish read-only diagnostics from scripts that can place or modify orders.
 

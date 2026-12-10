@@ -73,6 +73,7 @@ SIGNALS_COMMAND = "signals"
 CONVERT_COMMAND = "convert-currency"
 BOOTSTRAP_COMMAND = "bootstrap"
 REBALANCE_COMMAND = "rebalance"
+REFRESH_COMMAND = "refresh"
 
 
 class HistoricalDataProvider(Protocol):
@@ -1306,41 +1307,9 @@ def build_rebalance_parser() -> argparse.ArgumentParser:
 
 def load_holdings(path: Path):
     """Read holdings typed in by hand; see ``build_rebalance_parser``."""
-    from datetime import date as date_type
+    from backtesting.rebalance import load_holdings_file
 
-    from backtesting.rebalance import Holdings, Lot
-
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Cannot read holdings file {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError("The holdings file must contain a JSON object.")
-
-    def day(value):
-        return None if value in (None, "") else date_type.fromisoformat(value)
-
-    try:
-        lots = {
-            asset.strip().upper(): [
-                Lot(
-                    quantity=float(lot["quantity"]),
-                    unit_cost=float(lot["unit_cost"]),
-                    bought=day(lot.get("bought")),
-                )
-                for lot in asset_lots
-            ]
-            for asset, asset_lots in (data.get("lots") or {}).items()
-        }
-        return Holdings(
-            cash=float(data.get("cash", 0.0)),
-            lots=lots,
-            last_rebalance=day(data.get("last_rebalance")),
-            allowance_used=float(data.get("allowance_used", 0.0)),
-            loss_pot=float(data.get("loss_pot", 0.0)),
-        )
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"Invalid holdings file {path}: {exc}") from exc
+    return load_holdings_file(path)
 
 
 def run_rebalance_cli(args: argparse.Namespace):
@@ -1381,6 +1350,90 @@ def run_rebalance_cli(args: argparse.Namespace):
             tax_config=tax_config,
         )
     return path, plan
+
+
+def build_refresh_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli refresh",
+        description=(
+            "Capture fresh snapshots for every asset of a portfolio file and "
+            "write its rebalancing plan. Read-only: no broker is contacted "
+            "and no order is submitted."
+        ),
+    )
+    parser.add_argument("--portfolio", type=Path, required=True, help="Portfolio JSON file.")
+    parser.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="Use the snapshots already in data_dir instead of downloading.",
+    )
+    return parser
+
+
+def run_refresh(
+    portfolio,
+    provider_factory: Callable[[], HistoricalDataProvider] | None = None,
+    now: Callable[[], datetime] | None = None,
+    capture: bool = True,
+):
+    """Capture the portfolio's snapshots and save its plan.
+
+    Returns (report path, plan). Snapshots are downloaded with OHLC repair
+    into ``portfolio.data_dir``; the verified plan is written to
+    ``portfolio.report_dir/rebalance-<last close>.json``.
+    """
+    import argparse as _argparse
+
+    from backtesting.rebalance import build_rebalance_plan, load_holdings_file
+    from backtesting.reporting import save_rebalance_report
+
+    clock = now or (lambda: datetime.now(timezone.utc))
+    snapshots = {}
+    for ticker in portfolio.tickers:
+        path = portfolio.snapshot_path(ticker)
+        if capture:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            capture_snapshot(
+                _argparse.Namespace(
+                    ticker=ticker,
+                    interval="1d",
+                    period=portfolio.history,
+                    start=None,
+                    end=None,
+                    out=path,
+                    overwrite=True,
+                    repair_ohlc=True,
+                ),
+                provider_factory=provider_factory,
+                now=clock,
+            )
+        snapshot = load_snapshot(path)
+        if snapshot.metadata.ticker.upper() != ticker:
+            raise ValueError(f"{path} holds {snapshot.metadata.ticker}, not {ticker}.")
+        snapshots[ticker] = snapshot
+
+    holdings = load_holdings_file(portfolio.holdings_file)
+    plan = build_rebalance_plan(
+        {ticker: snapshot.bars for ticker, snapshot in snapshots.items()},
+        holdings,
+        portfolio.weights,
+        portfolio.rule,
+        portfolio.backtest_config,
+        portfolio.tax_config,
+        now=clock(),
+    )
+    report_path = portfolio.report_dir / f"rebalance-{plan.as_of.date().isoformat()}.json"
+    save_rebalance_report(
+        report_path,
+        snapshots=snapshots,
+        plan=plan,
+        holdings=holdings,
+        weights=portfolio.weights,
+        backtest_config=portfolio.backtest_config,
+        tax_config=portfolio.tax_config,
+        generated_at=clock(),
+    )
+    return report_path, plan
 
 
 def format_rebalance(plan) -> str:
@@ -1725,6 +1778,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_signals(report))
         if report_path is not None:
             print(f"Verified signal report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == REFRESH_COMMAND:
+        from backtesting.portfolio_file import load_portfolio_file
+
+        refresh_parser = build_refresh_parser()
+        refresh_args = refresh_parser.parse_args(arguments[1:])
+        try:
+            portfolio = load_portfolio_file(refresh_args.portfolio)
+            report_path, plan = run_refresh(portfolio, capture=not refresh_args.no_capture)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            refresh_parser.error(str(exc))
+        print(f"Portfolio: {portfolio.name}")
+        print(format_rebalance(plan))
+        print(f"Verified rebalancing report: {report_path}")
         return 0
 
     if arguments and arguments[0] == REBALANCE_COMMAND:

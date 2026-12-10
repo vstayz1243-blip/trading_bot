@@ -48,6 +48,12 @@ nicht widerlegen.
 
 ## Vorschläge
 
+Stand 2026-12-10: Vorschläge 1 bis 4 sind mit Stage 8 der Roadmap
+umgesetzt. `main.py` startet standardmäßig den Rebalancing-Bot
+(`bot/rebalance_bot.py`): feste Regel, einmal werktags nach Börsenschluss,
+kein automatischer Stop, bereinigte Kurse aus den Snapshots, nur Dry-Run.
+Der LLM-Bot bleibt mit `--mode llm` erhalten und ist unverändert.
+
 Keiner davon ist umgesetzt. Alles, was Strategie, Stops oder Ausführung
 betrifft, braucht deine ausdrückliche Freigabe.
 
