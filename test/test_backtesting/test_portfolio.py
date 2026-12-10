@@ -591,6 +591,7 @@ def test_portfolio_cli_applies_and_records_the_tax_model(tmp_path):
             "--report", str(tmp_path / "taxed.json"),
             "--tax", "--tax-allowance", "0",
             "--tax-exemption", "0.3", "--tax-exemptions", "bbb=0",
+            "--tax-non-funds", "bbb",
         ]
     )
 
@@ -599,6 +600,9 @@ def test_portfolio_cli_applies_and_records_the_tax_model(tmp_path):
     report = load_portfolio_report(path)
     assert report["tax_config"]["exemptions"] == {"BBB": 0.0}
     assert report["tax_config"]["default_exemption"] == 0.3
+    assert report["tax_config"]["vorabpauschale"] is True
+    assert report["tax_config"]["non_funds"] == ["BBB"]
+    assert report["tax_config"]["base_rates"]["2023"] == 0.0255
     assert report["strategy"]["taxes_paid"] == pytest.approx(result.strategy.taxes_paid)
     assert result.strategy.after_tax_annual_return_pct is not None
     assert "after tax" in format_portfolio(result)

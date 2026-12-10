@@ -900,6 +900,19 @@ def _add_tax_arguments(parser: argparse.ArgumentParser) -> None:
         default={},
         help="Per-asset partial exemptions, e.g. SPY-EUR=0.3,TLT-EUR=0.",
     )
+    group.add_argument(
+        "--tax-no-vorabpauschale",
+        action="store_true",
+        help="Do not charge the yearly Vorabpauschale on fund positions.",
+    )
+    group.add_argument(
+        "--tax-non-funds",
+        type=lambda value: frozenset(
+            item.strip().upper() for item in value.split(",") if item.strip()
+        ),
+        default=frozenset(),
+        help="Assets that are not funds (no Vorabpauschale), e.g. gold ETCs.",
+    )
 
 
 def _tax_config(args: argparse.Namespace) -> TaxConfig | None:
@@ -910,6 +923,8 @@ def _tax_config(args: argparse.Namespace) -> TaxConfig | None:
         allowance=args.tax_allowance,
         default_exemption=args.tax_exemption,
         exemptions=args.tax_exemptions,
+        vorabpauschale=not args.tax_no_vorabpauschale,
+        non_funds=args.tax_non_funds,
     )
 
 
@@ -939,9 +954,15 @@ async def run_portfolio_cli(
     portfolio_config = _portfolio_config(args)
     backtest_config = _backtest_config(args)
     tax_config = _tax_config(args)
-    unknown = set(tax_config.exemptions) - set(snapshots) if tax_config else set()
+    unknown = (
+        (set(tax_config.exemptions) | tax_config.non_funds) - set(snapshots)
+        if tax_config
+        else set()
+    )
     if unknown:
-        raise ValueError(f"--tax-exemptions names unknown assets: {sorted(unknown)}.")
+        raise ValueError(
+            f"--tax-exemptions or --tax-non-funds name unknown assets: {sorted(unknown)}."
+        )
     _validate_timeout(args.timeout)
 
     orchestrator = orchestrator_factory()

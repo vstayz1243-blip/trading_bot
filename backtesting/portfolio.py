@@ -373,6 +373,11 @@ def _simulate(
     equity_curve: list[float] = []
     exposure_curve: list[float] = []
 
+    # Price at the start of the current calendar year, for the Vorabpauschale.
+    year_start = {
+        asset: bars[max(warmup_bars - 1, 0)].close for asset, bars in aligned.items()
+    }
+
     def liquidation(asset: str, price: float) -> float:
         return quantities[asset] * price * (1.0 - slippage_rate) * (1.0 - fee_rate)
 
@@ -383,6 +388,22 @@ def _simulate(
             cash *= backtest_config.cash_growth(timestamps[index - 1], timestamp)
             if tax is not None and cash > before:
                 cash -= tax.interest(cash - before, timestamp)
+        if (
+            tax is not None
+            and index > warmup_bars
+            and timestamp.year != timestamps[index - 1].year
+        ):
+            # Vorabpauschale for the year that just ended, charged now.
+            for asset, bars in aligned.items():
+                year_end = bars[index - 1].close
+                cash -= tax.vorabpauschale(
+                    asset,
+                    timestamps[index - 1].year,
+                    year_start[asset],
+                    year_end,
+                    timestamp,
+                )
+                year_start[asset] = year_end
 
         opens = {asset: bars[index].open for asset, bars in aligned.items()}
         equity_open = cash + sum(liquidation(a, opens[a]) for a in aligned)
@@ -458,7 +479,7 @@ def _simulate(
             fees_paid += fee
             quantity = notional / price
             if tax is not None:
-                tax.buy(asset, quantity, notional + fee)
+                tax.buy(asset, quantity, notional + fee, timestamp)
             if quantities[asset] == 0 and stop_loss_pct is not None:
                 stop_prices[asset] = price * (1.0 - stop_loss_pct)
             quantities[asset] += quantity
