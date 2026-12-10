@@ -21,8 +21,11 @@ Stand: 2026-12-09, nach dem Merge von PR #3 (`9d07708` auf `main`).
 **Nacht 2026-12-09:** Stage 1 und Stage 2 umsetzen, testen und auswerten;
 alles bleibt uncommittet auf `claude/roadmap-next-stages`.
 
-**2026-12-10:** Review der Änderungen und Ergebnisse, dann Commit und Push
-nach Freigabe. Danach Stage 3. Am Ende entscheiden, ob Stage 4 sich lohnt.
+**Später am 2026-12-09:** Stage 1 und 2 committet (`450bad4`). Stage 3
+umgesetzt und ausgewertet, uncommittet.
+
+**2026-12-10:** Review von Stage 3, dann Commit und Push nach Freigabe.
+Danach entscheiden, ob Stage 4 sich lohnt.
 
 ## Vorbereitung
 
@@ -38,7 +41,7 @@ nach Freigabe. Danach Stage 3. Am Ende entscheiden, ob Stage 4 sich lohnt.
   entfernen. `.gitignore` schließt `.pyc` bereits aus; die Datei war vorher
   eingecheckt worden und änderte sich bei jedem Testlauf.
 
-## Stage 2: US-ETFs in Euro umrechnen (erledigt, uncommittet)
+## Stage 2: US-ETFs in Euro umrechnen (erledigt)
 
 **Ziel:** Das Portfolio aus Sicht eines Euro-Anlegers über 2007–2026
 testen, Finanzkrise inklusive.
@@ -73,17 +76,34 @@ eher von anderen Indizes (Europa statt EAFE, Euro- statt US-Anleihen,
 Europa-Energie) als von der Währung. Ob USD- oder EUR-Signale besser sind,
 ist nicht zu unterscheiden.
 
-## Stage 3: Ist der Unterschied echt oder Zufall?
+## Stage 3: Ist der Unterschied echt oder Zufall? (erledigt, uncommittet)
 
-- [ ] Block-Bootstrap über die täglichen Renditen. Es werden zusammenhängende
-  Abschnitte gezogen, damit Zusammenhänge zwischen aufeinanderfolgenden
-  Tagen erhalten bleiben.
-- [ ] Konfidenzintervalle für Sharpe-Differenz, Rendite und Drawdown,
-  Strategie gegen Benchmark.
-- [ ] Eigener CLI-Befehl und Report; reproduzierbar über einen festen Seed.
+- [x] Block-Bootstrap über die täglichen Renditen (`backtesting/bootstrap.py`):
+  gepaart (Strategie und Benchmark mit denselben Tagen), zusammenhängende
+  Blöcke (Standard 63 Tage, circular), Perzentil-Intervalle.
+- [x] Konfidenzintervalle für Rendite p. a., Sharpe und max. Drawdown,
+  jeweils Strategie, Benchmark und Differenz, dazu der Anteil der
+  Stichproben, in denen die Strategie besser war.
+- [x] CLI `bootstrap --portfolio-report …` mit verifiziertem Report
+  (`portfolio_bootstrap`), fester Seed (Standard 0), 15 Tests.
+- [x] Auswertung 10/2005–11/2026, sechs Anlageklassen, 50/200, 2000
+  Stichproben, 95-%-Intervalle der Differenz Strategie − immer investiert:
 
-**Frage:** Ist „Trendfilter ja oder nein“ eine Datenfrage oder
-Geschmackssache?
+| Portfolio | Rendite p. a. | Sharpe | max. Drawdown |
+|---|---|---|---|
+| EUR, Signale aus EUR | −1,8 [−4,9; +1,5], besser in 13 % | +0,08 [−0,15; +0,33], besser in 73 % | −9,1 [−18,6; +0,1], besser in 97 % |
+| EUR, Signale aus USD | −2,1 [−5,2; +1,1], besser in 10 % | +0,05 [−0,16; +0,28], besser in 66 % | −10,5 [−19,8; −0,6], besser in 98 % |
+| USD | −1,7 [−5,9; +2,7], besser in 21 % | +0,10 [−0,21; +0,41], besser in 68 % | −23,0 [−33,2; −1,9], besser in 99 % |
+
+Blocklängen 21, 126 und 252 sowie ein anderer Seed ändern das Bild nicht
+(Sharpe besser in 66–77 %, Drawdown in 97–100 % der Stichproben).
+
+**Antwort:** Der Sharpe-Vorteil des Trendfilters ist **nicht belastbar**,
+das Intervall schließt null klar ein. Ebenso wenig sicher sind die
+Renditekosten. Belastbar ist nur der **kleinere maximale Drawdown**, in USD
+deutlich, in EUR knapp. „Trendfilter ja oder nein“ ist damit
+Geschmackssache: Er tauscht etwa 2 Prozentpunkte erwartete Rendite gegen
+einen flacheren schlechtesten Verlauf, nicht gegen eine bessere Strategie.
 
 ## Stage 4: Momentum-Rotation (erst nach Stage 2 und 3)
 
