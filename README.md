@@ -455,6 +455,22 @@ The command runs as a `PORTFOLIO_ANALYSIS` CPU task and writes a verified
 `portfolio_backtest` report with both runs' metrics, fills, equity and
 exposure curves; `--strategy-from-report` accepts it as well.
 
+### German capital gains tax (model)
+
+`portfolio --tax` withholds a simplified German capital gains tax in the
+strategy and its benchmark alike, as a broker would on a private account:
+26.375 % (no church tax) on every sale with a gain and on cash interest,
+FIFO lots, a partial exemption per asset (`--tax-exemptions
+SPY-EUR=0.3,TLT-EUR=0`, default `--tax-exemption 0`), a yearly allowance
+(`--tax-allowance`, default 1000) and a loss pot that refunds tax withheld
+earlier in the same year and carries the rest forward. The tax leaves the
+cash account when it is withheld, so the equity curve, drawdown and Sharpe
+ratio are after tax. The output adds the tax a sale of everything at the
+last close would cost and the annual return after it, so tax deferral by
+holding is visible. Not modelled: Vorabpauschale, tax on distributions,
+church tax and special cases such as gold ETCs; fund costs are already in
+fund prices. This is a model for comparing strategies, not tax advice.
+
 ### Is the difference real? Block bootstrap
 
 One backtest gives one number per metric. `bootstrap` resamples the daily

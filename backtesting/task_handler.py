@@ -15,6 +15,7 @@ from backtesting.optimization import (
     AnyParameterGrid,
     run_grid_search,
 )
+from backtesting.taxes import TaxConfig
 from backtesting.portfolio import (
     PortfolioConfig,
     PortfolioResult,
@@ -139,6 +140,7 @@ def run_portfolio_backtest_task(
     portfolio_config: PortfolioConfig | None = None,
     backtest_config: BacktestConfig | None = None,
     signal_bars: Mapping[str, Sequence[OHLCVBar]] | None = None,
+    tax_config: TaxConfig | None = None,
 ) -> PortfolioResult:
     """Execute a portfolio backtest from a process-safe payload."""
 
@@ -164,10 +166,14 @@ def run_portfolio_backtest_task(
     ):
         raise TypeError("backtest_config must be a BacktestConfig instance.")
 
+    if tax_config is not None and not isinstance(tax_config, TaxConfig):
+        raise TypeError("tax_config must be a TaxConfig instance.")
+
     return run_portfolio_backtest(
         assets,
         strategy_config,
         portfolio_config=portfolio_config,
         backtest_config=backtest_config,
         signal_bars=signal_bars,
+        tax_config=tax_config,
     )

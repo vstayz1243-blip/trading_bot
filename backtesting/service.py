@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
 
+from backtesting.taxes import TaxConfig
 from backtesting.models import (
     AnyStrategyConfig,
     BacktestConfig,
@@ -224,12 +225,15 @@ class BacktestService:
         priority: TaskPriority = TaskPriority.NORMAL,
         metadata: Mapping[str, Any] | None = None,
         signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
+        tax_config: TaxConfig | None = None,
     ) -> Task:
         """Submit a portfolio backtest over several verified snapshots.
 
         ``signal_snapshots`` maps assets to proxy snapshots their signals are
-        computed from.
+        computed from; ``tax_config`` withholds tax on gains and interest.
         """
+        if tax_config is not None and not isinstance(tax_config, TaxConfig):
+            raise TypeError("tax_config must be a TaxConfig.")
         if not isinstance(snapshots, Mapping) or not snapshots:
             raise ValueError("snapshots must be a non-empty mapping.")
         for snapshot in snapshots.values():
@@ -265,6 +269,8 @@ class BacktestService:
                 for asset, snapshot in signal_snapshots.items()
             } or None,
         }
+        if tax_config is not None:
+            payload["tax_config"] = tax_config
         return await self._computing.submit_task(
             TaskType.PORTFOLIO_ANALYSIS,
             payload=payload,

@@ -55,6 +55,7 @@ from backtesting.metrics import (
 )
 from backtesting.models import AnyStrategyConfig, BacktestConfig, OHLCVBar
 from backtesting.strategies import create_strategy
+from backtesting.taxes import TaxAccount, TaxConfig
 
 MAX_PORTFOLIO_ASSETS = 50
 FILL_SIDES = frozenset({"BUY", "SELL"})
@@ -163,6 +164,17 @@ class PortfolioRun:
     equity_curve: tuple[float, ...] = field(default_factory=tuple)
     exposure_curve: tuple[float, ...] = field(default_factory=tuple)
     final_quantities: Mapping[str, float] = field(default_factory=dict)
+    # With a TaxConfig: tax withheld during the run (net of refunds), already
+    # out of the equity curve, and the tax a sale of everything at the last
+    # close would cost on top.
+    taxes_paid: float = 0.0
+    liquidation_tax: float = 0.0
+    after_tax_annual_return_pct: float | None = None
+
+    @property
+    def after_tax_final_capital(self) -> float:
+        """Final capital if every position were sold and taxed at the end."""
+        return self.final_capital - self.liquidation_tax
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,12 +233,17 @@ def run_portfolio_backtest(
     portfolio_config: PortfolioConfig | None = None,
     backtest_config: BacktestConfig | None = None,
     signal_bars: Mapping[str, Sequence[OHLCVBar]] | None = None,
+    tax_config: TaxConfig | None = None,
 ) -> PortfolioResult:
     """Backtest ``strategy_config`` on every asset with one shared account.
 
     ``signal_bars`` optionally maps traded assets to the bars their signals
-    are computed from (see the module docstring).
+    are computed from (see the module docstring). ``tax_config`` withholds
+    tax on realised gains and cash interest (see ``backtesting.taxes``) in
+    the strategy and the benchmark alike.
     """
+    if tax_config is not None and not isinstance(tax_config, TaxConfig):
+        raise TypeError("tax_config must be a TaxConfig.")
     portfolio_config = portfolio_config or PortfolioConfig()
     backtest_config = backtest_config or BacktestConfig()
     if not isinstance(portfolio_config, PortfolioConfig):
@@ -266,6 +283,7 @@ def run_portfolio_backtest(
         warmup_bars=warmup_bars,
         portfolio_config=portfolio_config,
         backtest_config=backtest_config,
+        tax_config=tax_config,
     )
     return PortfolioResult(
         assets=names,
@@ -332,7 +350,9 @@ def _simulate(
     warmup_bars: int,
     portfolio_config: PortfolioConfig,
     backtest_config: BacktestConfig,
+    tax_config: TaxConfig | None = None,
 ) -> PortfolioRun:
+    tax = TaxAccount(tax_config) if tax_config is not None else None
     fee_rate = backtest_config.fee_rate
     slippage_rate = backtest_config.slippage_rate
     max_order = backtest_config.max_order_value
@@ -359,7 +379,10 @@ def _simulate(
     for index in range(warmup_bars, len(timestamps)):
         timestamp = timestamps[index]
         if index > 0 and cash > 0:
+            before = cash
             cash *= backtest_config.cash_growth(timestamps[index - 1], timestamp)
+            if tax is not None and cash > before:
+                cash -= tax.interest(cash - before, timestamp)
 
         opens = {asset: bars[index].open for asset, bars in aligned.items()}
         equity_open = cash + sum(liquidation(a, opens[a]) for a in aligned)
@@ -409,10 +432,14 @@ def _simulate(
             fee = notional * fee_rate
             cash += notional - fee
             fees_paid += fee
+            if tax is not None:
+                cash -= tax.sell(asset, quantity, notional - fee, timestamp)
             quantities[asset] -= quantity
             if quantities[asset] * opens[asset] < MIN_TRADE_NOTIONAL:
                 quantities[asset] = 0.0
                 stop_prices[asset] = None
+                if tax is not None:
+                    tax.close_asset(asset)
             fills.append(
                 PortfolioFill(timestamp, asset, "SELL", quantity, price, fee, reason)
             )
@@ -430,6 +457,8 @@ def _simulate(
             cash = max(cash - notional - fee, 0.0)
             fees_paid += fee
             quantity = notional / price
+            if tax is not None:
+                tax.buy(asset, quantity, notional + fee)
             if quantities[asset] == 0 and stop_loss_pct is not None:
                 stop_prices[asset] = price * (1.0 - stop_loss_pct)
             quantities[asset] += quantity
@@ -451,6 +480,8 @@ def _simulate(
             fee = notional * fee_rate
             cash += notional - fee
             fees_paid += fee
+            if tax is not None:
+                cash -= tax.sell(asset, quantity, notional - fee, timestamp)
             quantities[asset] = 0.0
             stop_prices[asset] = None
             stopped[asset] = True
@@ -468,14 +499,23 @@ def _simulate(
     years = (timestamps[-1] - timestamps[warmup_bars]).total_seconds() / (
         365.25 * 24 * 3600
     )
-    growth = final_capital / initial_capital
-    annual = (growth ** (1 / years) - 1) * 100 if years > 0 and growth > 0 else 0.0
+    def annualise(final: float) -> float:
+        growth = final / initial_capital
+        value = (growth ** (1 / years) - 1) * 100 if years > 0 and growth > 0 else 0.0
+        return value if math.isfinite(value) else 0.0
+
+    annual = annualise(final_capital)
+    liquidation_tax = 0.0
+    if tax is not None:
+        liquidation_tax = tax.liquidation_tax(
+            {a: liquidation(a, closes[a]) for a in aligned}, timestamps[-1]
+        )
 
     return PortfolioRun(
         initial_capital=initial_capital,
         final_capital=final_capital,
         total_return_pct=calculate_total_return(initial_capital, final_capital),
-        annual_return_pct=annual if math.isfinite(annual) else 0.0,
+        annual_return_pct=annual,
         max_drawdown_pct=calculate_max_drawdown(equity_curve),
         sharpe_ratio=calculate_sharpe_ratio(equity_curve),
         average_exposure_pct=sum(exposure_curve) / len(exposure_curve) * 100,
@@ -484,4 +524,9 @@ def _simulate(
         equity_curve=tuple(equity_curve),
         exposure_curve=tuple(exposure_curve),
         final_quantities=dict(quantities),
+        taxes_paid=tax.taxes_paid if tax is not None else 0.0,
+        liquidation_tax=liquidation_tax,
+        after_tax_annual_return_pct=(
+            annualise(final_capital - liquidation_tax) if tax is not None else None
+        ),
     )
