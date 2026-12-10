@@ -5,7 +5,7 @@ import asyncio
 import json
 import math
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
@@ -74,6 +74,7 @@ CONVERT_COMMAND = "convert-currency"
 BOOTSTRAP_COMMAND = "bootstrap"
 REBALANCE_COMMAND = "rebalance"
 REFRESH_COMMAND = "refresh"
+SUMMARY_COMMAND = "summary"
 
 
 class HistoricalDataProvider(Protocol):
@@ -1494,6 +1495,34 @@ def run_refresh(
     return report_path, plan
 
 
+def build_summary_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli summary",
+        description=(
+            "Summarize the verified rebalancing reports and dry-run journals "
+            "of the last days as Markdown. Read-only: no broker is contacted "
+            "and no order is submitted."
+        ),
+    )
+    parser.add_argument(
+        "--report-dir", type=Path, required=True, help="Directory with rebalance-*.json."
+    )
+    parser.add_argument("--days", type=int, default=7, help="Days to summarize (default 7).")
+    parser.add_argument("--out", type=Path, help="Also write the Markdown to this file.")
+    return parser
+
+
+def run_summary_cli(args: argparse.Namespace, today: date | None = None) -> str:
+    """Render the summary of ``args.report_dir``; write it to ``args.out``."""
+    from backtesting.summary import render_markdown, summarize_reports
+
+    markdown = render_markdown(summarize_reports(args.report_dir, args.days, today))
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(markdown, encoding="utf-8")
+    return markdown
+
+
 def format_rebalance(plan) -> str:
     lines = [
         f"Rebalancing plan as of {plan.as_of.date()} "
@@ -1857,6 +1886,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Portfolio: {portfolio.name}")
         print(format_rebalance(plan))
         print(f"Verified rebalancing report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == SUMMARY_COMMAND:
+        summary_parser = build_summary_parser()
+        summary_args = summary_parser.parse_args(arguments[1:])
+        try:
+            markdown = run_summary_cli(summary_args)
+        except (OSError, ValueError, TypeError) as exc:
+            summary_parser.error(str(exc))
+        print(markdown, end="")
+        if summary_args.out is not None:
+            print(f"Summary written: {summary_args.out}")
         return 0
 
     if arguments and arguments[0] == REBALANCE_COMMAND:

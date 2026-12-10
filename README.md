@@ -601,6 +601,26 @@ job that runs `main.py --once` on weekdays at 22:30 (`--time HH:MM`),
 The script refuses a checkout without the rebalancing bot, `portfolio.json`
 or `.venv`. Output goes to `reports/launchd-rebalance.log`.
 
+### Weekly summary (read-only)
+
+`summary` condenses the verified `rebalance-<date>.json` plans in a report
+directory from the last `--days` days (default 7, ending today) into a short
+German Markdown page; `--out` also writes it to a file:
+
+```bash
+.venv/bin/python -m backtesting.cli summary --report-dir reports/rebalance \
+  --days 7 --out reports/rebalance/summary.md
+```
+
+The page lists each run (equity, due, number of orders, estimated tax,
+stale data and, where a `dry-run-<date>.json` journal exists, its
+OK/LIMITED/BLOCKED order counts), each asset's latest weight, target,
+deviation and its trend over the period, the largest deviation against the
+band and the next due date (`last_rebalance` plus `every_days`). Reports that
+fail verification are skipped and counted under the warnings, as are stale
+data and assets outside the band. It only reads files: no broker is
+contacted and no order is submitted.
+
 ### Signal report (read-only)
 
 `signals` evaluates the portfolio backtest's decision rule at the last bar

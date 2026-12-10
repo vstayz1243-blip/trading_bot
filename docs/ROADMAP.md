@@ -270,7 +270,7 @@ Hinweis: Mit den heutigen Limits (500 € pro Order, 1.000 € pro Position)
 kürzt der Bot die Orders eines echten Portfolios stark. Das ist gewollt;
 die Limits bleiben unverändert, bis du anders entscheidest.
 
-## Stage 9: Sparplan, Trading-212-Bestand, täglicher Lauf (erledigt)
+## Stage 9: Sparplan, Trading-212-Bestand, täglicher Lauf (erledigt, PR #8)
 
 - [x] Backtest mit Einzahlungen (`--contribution`, `--contribution-bars`,
   `--no-rebalance-sells`) und geldgewichteter Rendite nach Steuern. Eine
@@ -311,6 +311,42 @@ fehlt hier, weil die Einzahlungen die Tagesrenditen verzerren.
   installiert: Der Hauptordner des Repos steht auf einem alten Branch ohne
   Rebalancing-Bot, und `portfolio.json` fehlt dort noch.
 - [x] 19 neue Tests.
+
+## Stage 10: Gewichte prüfen und Inbetriebnahme (erledigt)
+
+- [x] Fünf vorher festgelegte Aufteilungen, sechs US-ETFs in EUR,
+  10/2005–11/2026, 100.000 €, jährlich ab 3 Punkten, mit Steuer und
+  Vorabpauschale, ohne Freibetrag:
+
+| Variante | p. a. nach Endverkauf | max. DD | Sharpe |
+|---|---:|---:|---:|
+| A gleich gewichtet (1/6) | **7,71 %** | 27,5 % | 0,61 |
+| B 60/40 (SPY 30, EFA 20, EEM 10, TLT 40) | 6,41 % | 22,3 % | 0,58 |
+| C ohne Energie (je 20 %) | 7,27 % | 24,8 % | 0,61 |
+| D mehr Anleihen (TLT 35 %) | 6,59 % | **19,8 %** | 0,62 |
+| E Aktien, Anleihen, Gold ohne Energie | 7,38 % | 21,7 % | **0,66** |
+
+Bootstrap gegen A: Alle zwölf 95-%-Intervalle (Rendite, Sharpe, Drawdown)
+schließen null ein. In der ersten Hälfte (2005–2015) lagen alle
+Alternativen vor A, in der zweiten (2016–2026) A klar vorn; der Vorsprung
+von A ist also nicht stabil.
+
+**Antwort:** Keine Aufteilung ist belastbar besser oder schlechter als
+gleich gewichtet. Mehr Anleihen oder weniger Energie tauschen etwas Rendite
+gegen einen flacheren schlechtesten Verlauf; das ist eine Frage der
+Risikoneigung, kein Vorteil, den die Daten belegen. Die Vorlage bleibt
+gleich gewichtet.
+
+- [x] Inbetriebnahme: Hauptordner per Fast-Forward auf `main` gebracht,
+  `portfolio.json` aus der UCITS-Vorlage angelegt, Probelauf mit dem
+  Beispielbestand erfolgreich (`orders_submitted: false`). Alle Käufe waren
+  `BLOCKED`, weil schon die Beispielpositionen über `MAX_POSITION_VALUE`
+  liegen. launchd-Job nicht installiert, weil `holdings.json` fehlt.
+- [x] Wochenübersicht: `python -m backtesting.cli summary --report-dir
+  reports/rebalance [--days 7] [--out FILE.md]` fasst die geprüften Pläne
+  und Dry-Run-Journale zusammen (Abweichung je Titel, nächster Termin,
+  Order-Status, Warnungen). Nur lesend, sieben neue Tests.
+- [x] Gemergte Branches der PRs #3 bis #8 auf GitHub gelöscht.
 
 ## Stage 4: Momentum-Rotation (zurückgestellt)
 
