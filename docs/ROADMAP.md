@@ -24,8 +24,9 @@ alles bleibt uncommittet auf `claude/roadmap-next-stages`.
 **Später am 2026-12-09:** Stage 1 und 2 committet (`450bad4`). Stage 3
 umgesetzt und ausgewertet, uncommittet.
 
-**2026-12-10:** Review von Stage 3, dann Commit und Push nach Freigabe.
-Danach entscheiden, ob Stage 4 sich lohnt.
+**2026-12-10:** Stage 3 committet (`a564fcb`), PR #4 offen. Steuer-Stage
+(3b) umgesetzt und ausgewertet, uncommittet. Danach entscheiden, ob
+Stage 4 sich lohnt.
 
 ## Vorbereitung
 
@@ -76,7 +77,7 @@ eher von anderen Indizes (Europa statt EAFE, Euro- statt US-Anleihen,
 Europa-Energie) als von der Währung. Ob USD- oder EUR-Signale besser sind,
 ist nicht zu unterscheiden.
 
-## Stage 3: Ist der Unterschied echt oder Zufall? (erledigt, uncommittet)
+## Stage 3: Ist der Unterschied echt oder Zufall? (erledigt)
 
 - [x] Block-Bootstrap über die täglichen Renditen (`backtesting/bootstrap.py`):
   gepaart (Strategie und Benchmark mit denselben Tagen), zusammenhängende
@@ -104,6 +105,52 @@ Renditekosten. Belastbar ist nur der **kleinere maximale Drawdown**, in USD
 deutlich, in EUR knapp. „Trendfilter ja oder nein“ ist damit
 Geschmackssache: Er tauscht etwa 2 Prozentpunkte erwartete Rendite gegen
 einen flacheren schlechtesten Verlauf, nicht gegen eine bessere Strategie.
+
+## Stage 3b: Steuern (erledigt, uncommittet)
+
+**Ziel:** Netto-Vergleich für einen Anleger in Deutschland. Ein Modell,
+keine Steuerberatung.
+
+- [x] `backtesting/taxes.py`: Abgeltungssteuer 26,375 % (ohne
+  Kirchensteuer), Einbehalt bei jedem Verkauf mit Gewinn und auf Zinsen,
+  FIFO, Teilfreistellung je Titel, Sparerpauschbetrag pro Kalenderjahr,
+  Verlusttopf mit Erstattung im selben Jahr und Vortrag.
+- [x] Portfolio-Backtest, CPU-Task, Report und CLI (`portfolio --tax`,
+  `--tax-exemptions`, `--tax-allowance`, `--tax-rate`). Strategie und
+  Benchmark werden gleich besteuert. Zusätzlich: Steuer bei Verkauf aller
+  Positionen am Ende und Netto-Rendite danach.
+- [x] Nicht modelliert: Vorabpauschale, Steuer auf Ausschüttungen,
+  Kirchensteuer, Steuerfreiheit von Gold-ETCs nach einem Jahr. Fondskosten
+  (TER) stecken bereits in den Kursen.
+- [x] Auswertung 10/2005–11/2026, sechs US-ETFs in EUR, 100.000 €
+  Startkapital, 1 % Zins auf Cash, Teilfreistellung 30 % für Aktien-ETFs
+  und 0 % für TLT und GLD, ohne Freibetrag (gilt, wenn er schon anderweitig
+  genutzt ist), Rendite p. a.:
+
+| Rebalancing | Variante | ohne Steuer | mit Steuer, ohne Endverkauf | nach Endverkauf |
+|---|---|---:|---:|---:|
+| monatlich | 50/200 | 6,9 % | 5,7 % | 5,5 % |
+| monatlich | immer investiert | 8,7 % | 7,4 % | 7,2 % |
+| jährlich | 50/200 | 7,1 % | 5,9 % | 5,7 % |
+| jährlich | immer investiert | 8,9 % | 8,3 % | 7,7 % |
+
+Mit Signalen aus USD-Kursen liegt 50/200 jeweils weitere 0,1–0,3 Punkte
+darunter. Mit 1.000 € Freibetrag ändert sich der Abstand um weniger als
+0,2 Punkte.
+
+Bootstrap der Differenz 50/200 − immer investiert, jährliches Rebalancing,
+mit Steuer: Rendite −2,4 Punkte [−5,3; +0,7], Strategie besser in 6 %;
+Sharpe −0,01 [−0,23; +0,23], besser in 43 %; Drawdown −7,9 Punkte
+[−15,4; +3,1], besser in 91 %.
+
+**Antwort:** Nach Steuern wird der Trendfilter nicht besser, eher
+schlechter. Bei monatlichem Rebalancing zahlt auch „immer investiert“
+laufend Steuern, der Abstand bleibt bei etwa 1,6–1,8 Punkten. Beim
+realistischeren jährlichen Rebalancing schiebt „immer investiert“ die
+Steuer auf: Der Abstand wächst auf 2,0 Punkte nach Endverkauf und
+2,4 Punkte, solange nicht verkauft wird. Der kleine Sharpe-Vorteil
+verschwindet ganz. Es bleibt nur der flachere schlechteste Verlauf,
+und auch der ist nach Steuern nicht mehr signifikant.
 
 ## Stage 4: Momentum-Rotation (erst nach Stage 2 und 3)
 

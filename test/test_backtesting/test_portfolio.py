@@ -577,3 +577,39 @@ def test_portfolio_cli_records_signal_snapshots(tmp_path):
     args.signal_snapshots = {"ZZZ": proxy}
     with pytest.raises(ValueError, match="outside"):
         asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))
+
+
+def test_portfolio_cli_applies_and_records_the_tax_model(tmp_path):
+    a = save_json_snapshot(snapshot("AAA", wave()), tmp_path / "a.json")
+    b = save_json_snapshot(snapshot("BBB", wave(drift=0.3)), tmp_path / "b.json")
+    base = [
+        "--snapshots", f"{a},{b}",
+        "--trend-fast-period", "10", "--trend-slow-period", "40",
+    ]
+    args = build_portfolio_parser().parse_args(
+        base + [
+            "--report", str(tmp_path / "taxed.json"),
+            "--tax", "--tax-allowance", "0",
+            "--tax-exemption", "0.3", "--tax-exemptions", "bbb=0",
+        ]
+    )
+
+    path, result = asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))
+
+    report = load_portfolio_report(path)
+    assert report["tax_config"]["exemptions"] == {"BBB": 0.0}
+    assert report["tax_config"]["default_exemption"] == 0.3
+    assert report["strategy"]["taxes_paid"] == pytest.approx(result.strategy.taxes_paid)
+    assert result.strategy.after_tax_annual_return_pct is not None
+    assert "after tax" in format_portfolio(result)
+
+    plain_args = build_portfolio_parser().parse_args(
+        base + ["--report", str(tmp_path / "plain.json")]
+    )
+    _, plain = asyncio.run(run_portfolio_cli(plain_args, orchestrator_factory=make_orchestrator))
+    assert load_portfolio_report(tmp_path / "plain.json")["tax_config"] is None
+    assert "after tax" not in format_portfolio(plain)
+
+    args.tax_exemptions = {"ZZZ": 0.3}
+    with pytest.raises(ValueError, match="unknown"):
+        asyncio.run(run_portfolio_cli(args, orchestrator_factory=make_orchestrator))

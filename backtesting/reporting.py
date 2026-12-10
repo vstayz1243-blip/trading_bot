@@ -31,6 +31,7 @@ from backtesting.strategies import (
     strategy_config_from_dict,
     strategy_config_to_dict,
 )
+from backtesting.taxes import TaxConfig
 from backtesting.walk_forward import (
     ParameterStability,
     WalkForwardConfig,
@@ -357,8 +358,11 @@ def save_portfolio_report(
     backtest_config: BacktestConfig,
     generated_at: datetime | None = None,
     signal_snapshots: Mapping[str, HistoricalDataSnapshot] | None = None,
+    tax_config: TaxConfig | None = None,
 ) -> Path:
     """Persist a portfolio backtest with its always-invested benchmark."""
+    if tax_config is not None and not isinstance(tax_config, TaxConfig):
+        raise TypeError("tax_config must be a TaxConfig.")
     if not isinstance(result, PortfolioResult):
         raise TypeError("result must be a PortfolioResult.")
     if set(snapshots) != set(result.assets):
@@ -394,6 +398,16 @@ def save_portfolio_report(
             "warmup_bars": result.warmup_bars,
         },
         "backtest_config": _backtest_config_to_dict(backtest_config),
+        "tax_config": (
+            None
+            if tax_config is None
+            else {
+                "rate": tax_config.rate,
+                "allowance": tax_config.allowance,
+                "default_exemption": tax_config.default_exemption,
+                "exemptions": dict(tax_config.exemptions),
+            }
+        ),
         "start": result.start.isoformat(),
         "end": result.end.isoformat(),
         "bars": result.bars,
@@ -606,6 +620,10 @@ def _portfolio_run_to_dict(run: PortfolioRun) -> dict[str, Any]:
         "sharpe_ratio": run.sharpe_ratio,
         "average_exposure_pct": run.average_exposure_pct,
         "fees_paid": run.fees_paid,
+        "taxes_paid": run.taxes_paid,
+        "liquidation_tax": run.liquidation_tax,
+        "after_tax_final_capital": run.after_tax_final_capital,
+        "after_tax_annual_return_pct": run.after_tax_annual_return_pct,
         "fill_count": len(run.fills),
         "final_quantities": dict(run.final_quantities),
         "fills": [

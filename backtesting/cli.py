@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
+from backtesting.taxes import GERMAN_ALLOWANCE, GERMAN_TAX_RATE, TaxConfig
 from backtesting.models import (
     AnyStrategyConfig,
     BacktestConfig,
@@ -846,10 +847,70 @@ def build_portfolio_parser() -> argparse.ArgumentParser:
         help="Bars that only feed the indicators (default: strategy lookback).",
     )
     _add_signal_snapshot_argument(parser)
+    _add_tax_arguments(parser)
     _add_memory_argument(parser)
     _add_risk_arguments(parser)
     parser.add_argument("--timeout", type=float, default=300.0)
     return parser
+
+
+def _exemptions(value: str) -> dict[str, float]:
+    shares: dict[str, float] = {}
+    for item in value.split(","):
+        asset, separator, share = item.partition("=")
+        if not separator or not asset.strip():
+            raise argparse.ArgumentTypeError(f"expected ASSET=SHARE pairs, got {item!r}")
+        try:
+            shares[asset.strip().upper()] = float(share)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"exemption of {asset.strip()} is not a number: {share!r}"
+            ) from exc
+    return shares
+
+
+def _add_tax_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group(
+        "German capital gains tax (a model, not tax advice)"
+    )
+    group.add_argument(
+        "--tax",
+        action="store_true",
+        help=(
+            "Withhold tax on realised gains and cash interest in strategy and "
+            "benchmark: FIFO, loss pot, yearly allowance, partial exemption."
+        ),
+    )
+    group.add_argument("--tax-rate", type=float, default=GERMAN_TAX_RATE)
+    group.add_argument(
+        "--tax-allowance",
+        type=float,
+        default=GERMAN_ALLOWANCE,
+        help="Tax-free income per calendar year (Sparerpauschbetrag).",
+    )
+    group.add_argument(
+        "--tax-exemption",
+        type=float,
+        default=0.0,
+        help="Partial exemption for assets not in --tax-exemptions (0.3 for equity ETFs).",
+    )
+    group.add_argument(
+        "--tax-exemptions",
+        type=_exemptions,
+        default={},
+        help="Per-asset partial exemptions, e.g. SPY-EUR=0.3,TLT-EUR=0.",
+    )
+
+
+def _tax_config(args: argparse.Namespace) -> TaxConfig | None:
+    if not getattr(args, "tax", False):
+        return None
+    return TaxConfig(
+        rate=args.tax_rate,
+        allowance=args.tax_allowance,
+        default_exemption=args.tax_exemption,
+        exemptions=args.tax_exemptions,
+    )
 
 
 def _portfolio_config(args: argparse.Namespace) -> PortfolioConfig:
@@ -877,6 +938,10 @@ async def run_portfolio_cli(
     strategy_config = _strategy_config(args)
     portfolio_config = _portfolio_config(args)
     backtest_config = _backtest_config(args)
+    tax_config = _tax_config(args)
+    unknown = set(tax_config.exemptions) - set(snapshots) if tax_config else set()
+    if unknown:
+        raise ValueError(f"--tax-exemptions names unknown assets: {sorted(unknown)}.")
     _validate_timeout(args.timeout)
 
     orchestrator = orchestrator_factory()
@@ -890,6 +955,7 @@ async def run_portfolio_cli(
             backtest_config=backtest_config,
             metadata=_task_metadata(args),
             signal_snapshots=signal_snapshots,
+            tax_config=tax_config,
         )
         result = await _wait_with_resource_hint(
             orchestrator,
@@ -907,6 +973,7 @@ async def run_portfolio_cli(
             portfolio_config=portfolio_config,
             backtest_config=backtest_config,
             signal_snapshots=signal_snapshots,
+            tax_config=tax_config,
         )
         return path, result
     finally:
@@ -931,6 +998,24 @@ def format_portfolio(result) -> str:
             f"{name:16s} {run.total_return_pct:9.2f} {run.annual_return_pct:7.2f} "
             f"{run.max_drawdown_pct:9.2f} {run.sharpe_ratio:7.2f} "
             f"{run.average_exposure_pct:11.1f} {len(run.fills):6d}"
+        )
+    if result.strategy.after_tax_annual_return_pct is not None:
+        lines.append(
+            f"{'after tax':16s} {'taxes paid':>12s} {'tax on sale':>12s} "
+            f"{'net final':>12s} {'net p.a. %':>11s}"
+        )
+        for name, run in (
+            ("strategy", result.strategy),
+            ("always_invested", result.benchmark),
+        ):
+            lines.append(
+                f"{name:16s} {run.taxes_paid:12,.2f} {run.liquidation_tax:12,.2f} "
+                f"{run.after_tax_final_capital:12,.2f} "
+                f"{run.after_tax_annual_return_pct:11.2f}"
+            )
+        lines.append(
+            "Taxes paid are already out of the equity curve; 'tax on sale' is "
+            "what selling everything at the last close would add."
         )
     return "\n".join(lines)
 
