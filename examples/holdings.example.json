@@ -7,7 +7,7 @@
   "lots": {
     "IUSA.DE": [{"quantity": 100, "unit_cost": 45.00, "bought": "2024-03-01"}],
     "EXSA.DE": [{"quantity": 100, "unit_cost": 48.00, "bought": "2024-03-01"}],
-    "IQQE.DE": [{"quantity": 150, "unit_cost": 30.00, "bought": "2024-03-01"}],
+    "IBC3.DE": [{"quantity": 800, "unit_cost": 5.50, "bought": "2024-03-01"}],
     "IBCL.DE": [{"quantity": 30, "unit_cost": 150.00, "bought": "2024-03-01"}],
     "4GLD.DE": [{"quantity": 70, "unit_cost": 62.00, "bought": "2024-03-01"}],
     "EXH1.DE": [{"quantity": 110, "unit_cost": 40.00, "bought": "2024-03-01"}]
