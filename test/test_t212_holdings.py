@@ -16,7 +16,7 @@ from bot.t212_holdings import (
 class FakeClient:
     """Records every call; order methods fail the test if touched."""
 
-    def __init__(self, positions=None, summary=None):
+    def __init__(self, positions=None, summary=None, instruments=None):
         self.calls = []
         self.closed = False
         self.positions = positions if positions is not None else [
@@ -26,6 +26,7 @@ class FakeClient:
              "quantity": 1, "averagePricePaid": 150.0},
         ]
         self.summary = summary or {"currency": "EUR", "cash": {"availableToTrade": 1234.5}}
+        self.instruments = instruments if instruments is not None else []
 
     def get_positions(self):
         self.calls.append("get_positions")
@@ -34,6 +35,10 @@ class FakeClient:
     def get_account_summary(self):
         self.calls.append("get_account_summary")
         return self.summary
+
+    def get_instruments(self):
+        self.calls.append("get_instruments")
+        return self.instruments
 
     def place_market_order(self, *args, **kwargs):  # pragma: no cover
         raise AssertionError("no order may be placed")
@@ -62,7 +67,7 @@ def test_positions_become_one_lot_at_the_average_price():
 def test_the_wrapper_exposes_no_order_methods():
     wrapper = ReadOnlyTrading212(FakeClient())
     public = {name for name in dir(wrapper) if not name.startswith("_")}
-    assert public == {"get_positions", "get_account_summary"}
+    assert public == {"get_positions", "get_account_summary", "get_instruments"}
     with pytest.raises(TypeError):
         holdings_from_trading212(FakeClient(), MAP)
 
@@ -189,3 +194,45 @@ def test_main_rereads_the_portfolio_file_for_every_holdings_load(tmp_path, monke
     captured["loader"]()
 
     assert maps == [{"IUSAd_EQ": "IUSA.DE"}, {"IUSAx_EQ": "IUSA.DE"}]
+
+
+def test_a_missing_position_currency_is_taken_from_the_instrument_list():
+    # The demo positions endpoint leaves currencyCode empty.
+    positions = [
+        {"instrument": {"ticker": "IUSAd_EQ", "currencyCode": None},
+         "quantity": 10, "averagePricePaid": 50.0},
+        {"instrument": {"ticker": "AAPL_US_EQ"}, "quantity": 1, "averagePricePaid": 150.0},
+    ]
+    instruments = [
+        {"ticker": "IUSAd_EQ", "currencyCode": "EUR"},
+        {"ticker": "IEEMl_EQ", "currencyCode": "GBX"},
+    ]
+    client = FakeClient(positions, instruments=instruments)
+
+    holdings, unmapped = holdings_from_trading212(ReadOnlyTrading212(client), MAP)
+
+    assert holdings.lots["IUSA.DE"][0].quantity == 10.0
+    assert unmapped == ("AAPL_US_EQ",)
+    assert client.calls.count("get_instruments") == 1
+
+    # A listed currency other than the plan's is still refused.
+    london = [{"instrument": {"ticker": "IEEMl_EQ"}, "quantity": 2, "averagePricePaid": 30.0}]
+    with pytest.raises(ValueError, match="GBX"):
+        holdings_from_trading212(
+            ReadOnlyTrading212(FakeClient(london, instruments=instruments)),
+            {"IEEMl_EQ": "IQQE.DE"},
+        )
+    # Neither the position nor the list states it: error.
+    with pytest.raises(ValueError, match="no currency"):
+        holdings_from_trading212(
+            ReadOnlyTrading212(FakeClient(london, instruments=[])),
+            {"IEEMl_EQ": "IQQE.DE"},
+        )
+
+
+def test_the_instrument_list_is_only_fetched_when_needed():
+    client = FakeClient()
+
+    holdings_from_trading212(ReadOnlyTrading212(client), MAP)
+
+    assert "get_instruments" not in client.calls
