@@ -1,12 +1,12 @@
 {
   "name": "UCITS, sechs Anlageklassen, gleich gewichtet",
   "assets": {
-    "IUSA.DE": {"weight": 0.1667, "exemption": 0.3},
-    "EXSA.DE": {"weight": 0.1667, "exemption": 0.3},
-    "IQQE.DE": {"weight": 0.1667, "exemption": 0.3},
-    "IBCL.DE": {"weight": 0.1667, "exemption": 0.0},
-    "4GLD.DE": {"weight": 0.1666, "fund": false},
-    "EXH1.DE": {"weight": 0.1666, "exemption": 0.3}
+    "IUSA.DE": {"weight": 0.1667, "exemption": 0.3, "trading212": "IUSAa1_EQ"},
+    "EXSA.DE": {"weight": 0.1667, "exemption": 0.3, "trading212": "EXSAd_EQ"},
+    "IBC3.DE": {"weight": 0.1667, "exemption": 0.3, "trading212": "IBC3d_EQ"},
+    "IBCL.DE": {"weight": 0.1667, "exemption": 0.0, "trading212": "IBCLd_EQ"},
+    "4GLD.DE": {"weight": 0.1666, "fund": false, "trading212": "4GLDd_EQ"},
+    "EXH1.DE": {"weight": 0.1666, "exemption": 0.3, "trading212": "EXH1d_EQ"}
   },
   "rule": {"band": 0.03, "every_days": 365, "sells": true, "invest_cash": true},
   "costs": {"fee_rate": 0.0, "slippage_rate": 0.001},

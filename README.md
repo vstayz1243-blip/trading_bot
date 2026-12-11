@@ -563,7 +563,9 @@ credentials are read; keep the holdings file out of Git.
 
 A portfolio file names the assets, target weights, partial exemptions,
 rebalancing rule, costs and tax options once, so the plan needs one command.
-`examples/portfolio.ucits.json` is a template for six UCITS ETFs on Xetra and
+`examples/portfolio.ucits.json` is a template for six UCITS ETFs on Xetra (with
+their Trading 212 tickers, all traded in EUR; emerging markets use IBC3, the
+iShares Core MSCI EM IMI (Dist), because IQQE has no EUR line at Trading 212) and
 `examples/holdings.example.json` a template for the holdings. Copy them to
 `portfolio.json` and `holdings.json` in the repository root (both are
 ignored by Git) and enter your real lots:

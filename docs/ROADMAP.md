@@ -363,9 +363,13 @@ zahlt damit genau die Steuern, die seltenes Umschichten spart.
 
 ## Offene Entscheidungen (beim Nutzer)
 
-1. **Handelbarkeit bei Trading 212:** Welche der sechs UCITS-Instrumente
-   (IUSA.DE, EXSA.DE, IQQE.DE, IBCL.DE, 4GLD.DE, EXH1.DE) sind verfügbar?
-   Nicht geprüft.
+1. **Handelbarkeit bei Trading 212 (geklärt 2026-12-11):** Im Demo-Konto
+   gibt es IUSA (`IUSAa1_EQ`), EXSA, IBCL, 4GLD und EXH1 (je `…d_EQ`) in EUR.
+   IQQE (IE00B0M63177) gibt es nur in GBX und USD; er ist deshalb durch
+   IBC3.DE (iShares Core MSCI EM IMI Dist, IE00BD45KH83, `IBC3d_EQ`) ersetzt.
+   Seit 2019 laufen beide fast gleich: Korrelation der Tagesrenditen 0,996,
+   8,4 gegenüber 8,1 % p. a., Tracking Error 1,5 %. Die Yahoo-Daten von IBC3
+   aus dem Auflagejahr 2018 sind lückenhaft und taugen nicht für Backtests.
 2. **Risiko-Limits für das Portfolio:** `MAX_ORDER_VALUE` (500 €) und
    `MAX_POSITION_VALUE` (1.000 €) passen zu einer Einzelaktie, nicht zu
    einem ganzen Portfolio. Ändern nur mit ausdrücklicher Freigabe.
