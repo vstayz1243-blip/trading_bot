@@ -1,15 +1,17 @@
 """Read the holdings for the rebalancing plan from Trading 212, read-only.
 
-``ReadOnlyTrading212`` wraps a client and exposes only the two reading
-calls the plan needs (positions and account summary); nothing here can
-place, change or cancel an order. The existing ``Trading212Client`` only
+``ReadOnlyTrading212`` wraps a client and exposes only the reading calls
+the plan needs (positions, account summary and the instrument list);
+nothing here can place, change or cancel an order. The existing ``Trading212Client`` only
 talks to the Trading 212 demo API, so this reads the demo account; the real
 account stays out of reach until that lock is lifted on purpose.
 
 Trading 212 reports one average price per position, not the single
 purchases. Each position therefore becomes one lot at its average price
 without a purchase date, which makes the tax estimate of a sale only
-approximate. The year's used allowance, the loss pot and the date of the
+approximate. The positions endpoint does not always state a position's
+currency; it is then taken from the instrument list, fetched once and only
+when needed. The year's used allowance, the loss pot and the date of the
 last rebalance cannot be read from the API and come from the holdings file
 when it exists.
 """
@@ -29,6 +31,8 @@ class _ReadingClient(Protocol):
 
     def get_account_summary(self) -> dict[str, Any]: ...
 
+    def get_instruments(self) -> list[dict[str, Any]]: ...
+
 
 class ReadOnlyTrading212:
     """Only the reading calls of a Trading 212 client."""
@@ -43,6 +47,9 @@ class ReadOnlyTrading212:
 
     def get_account_summary(self) -> dict[str, Any]:
         return self._client.get_account_summary()
+
+    def get_instruments(self) -> list[dict[str, Any]]:
+        return self._client.get_instruments()
 
 
 def _number(value: Any, name: str) -> float:
@@ -65,9 +72,10 @@ def holdings_from_trading212(
 
     ``ticker_map`` maps Trading 212 tickers (``IUSAd_EQ``) to the portfolio
     tickers (``IUSA.DE``). Positions of other instruments are left out and
-    returned, so the caller can report them. Every mapped position must
-    state its currency and be priced in ``currency``; negative cash is an
-    error.
+    returned, so the caller can report them. Every mapped position must be
+    priced in ``currency``: its currency comes from the position or, if the
+    position does not state one, from the instrument list. A currency that
+    neither states is an error, as is negative cash.
     """
     if not isinstance(account, ReadOnlyTrading212):
         raise TypeError("account must be wrapped in ReadOnlyTrading212.")
@@ -89,6 +97,23 @@ def holdings_from_trading212(
             "before planning."
         )
 
+    instrument_currencies: dict[str, str] | None = None
+
+    def listed_currency(ticker: str) -> str | None:
+        nonlocal instrument_currencies
+        if instrument_currencies is None:
+            instruments = account.get_instruments()
+            if not isinstance(instruments, list):
+                raise ValueError("Trading 212 returned no instrument list.")
+            instrument_currencies = {
+                item["ticker"]: str(item["currencyCode"]).upper()
+                for item in instruments
+                if isinstance(item, dict)
+                and isinstance(item.get("ticker"), str)
+                and item.get("currencyCode")
+            }
+        return instrument_currencies.get(ticker)
+
     lots: dict[str, list[Lot]] = {}
     unmapped = []
     for item in account.get_positions():
@@ -103,9 +128,13 @@ def holdings_from_trading212(
         if asset is None:
             unmapped.append(ticker)
             continue
-        if not instrument.get("currencyCode"):
+        position_currency = (
+            str(instrument["currencyCode"]).upper()
+            if instrument.get("currencyCode")
+            else listed_currency(ticker)
+        )
+        if not position_currency:
             raise ValueError(f"Trading 212 returned no currency for {ticker}.")
-        position_currency = str(instrument["currencyCode"]).upper()
         if position_currency != currency:
             raise ValueError(f"{ticker} is priced in {position_currency}, not {currency}.")
         price = _number(
