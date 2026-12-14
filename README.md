@@ -505,6 +505,19 @@ lower drawdown counts as better). Annual return here uses 252 bars per
 year. The bootstrap can only reshuffle the history it is given: it does not
 invent crises that history lacks.
 
+### Momentum rotation (research only)
+
+`momentum` tests a monthly rotation (roadmap Stage 4): at the close of each
+month's first bar, rank the assets by their trailing return over
+`--lookback-months` (21 bars each), hold the best `--top-n` with equal
+weights, and leave a slot in cash if its asset did not beat cash
+(`--absolute-filter cash|zero|none`). Trades fill at the next open. The
+static portfolio (`--static-rebalance-bars 252 --static-band 0.03`) and
+buy-and-hold run over the same bars with the same costs (`--costs-from
+portfolio.json`) and tax model; the output adds pre-tax returns, turnover,
+taxes, both halves and, with `--bootstrap-samples`, intervals against the
+static portfolio. The module is not used by the bot or any execution path.
+
 ### Savings plan in the portfolio backtest
 
 `portfolio --contribution 500 --contribution-bars 21` adds 500 every 21 bars

@@ -48,6 +48,7 @@ PORTFOLIO_REPORT_TYPE = "portfolio_backtest"
 SIGNAL_REPORT_TYPE = "portfolio_signals"
 BOOTSTRAP_REPORT_TYPE = "portfolio_bootstrap"
 REBALANCE_REPORT_TYPE = "rebalance_plan"
+MOMENTUM_REPORT_TYPE = "momentum_study"
 
 
 class BacktestReportError(ValueError):
@@ -609,6 +610,60 @@ def load_rebalance_report(path: str | Path) -> dict[str, Any]:
     payload = _load_verified_report(path, "Rebalance report")
     if payload.get("report_type") != REBALANCE_REPORT_TYPE:
         raise BacktestReportError("Rebalance report has an unexpected report type.")
+    return payload
+
+
+def save_momentum_report(
+    path: str | Path,
+    *,
+    snapshots: Mapping[str, HistoricalDataSnapshot],
+    study: Mapping[str, Any],
+    backtest_config: BacktestConfig,
+    tax_config: TaxConfig | None = None,
+    generated_at: datetime | None = None,
+) -> Path:
+    """Persist a momentum study (``backtesting.momentum.run_momentum_study``).
+
+    Research only (roadmap Stage 4): the figures of every run, no curves.
+    """
+    if set(snapshots) != set(study.get("assets", ())):
+        raise ValueError("snapshots must name exactly the study's assets.")
+    if not isinstance(backtest_config, BacktestConfig):
+        raise TypeError("backtest_config must be a BacktestConfig.")
+    if tax_config is not None and not isinstance(tax_config, TaxConfig):
+        raise TypeError("tax_config must be a TaxConfig.")
+    generated_at = generated_at or datetime.now(timezone.utc)
+    payload = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_type": MOMENTUM_REPORT_TYPE,
+        "generated_at": generated_at.isoformat(),
+        "snapshots": {
+            asset: _snapshot_to_dict(snapshots[asset]) for asset in study["assets"]
+        },
+        "backtest_config": _backtest_config_to_dict(backtest_config),
+        "tax_config": (
+            None
+            if tax_config is None
+            else {
+                "rate": tax_config.rate,
+                "allowance": tax_config.allowance,
+                "default_exemption": tax_config.default_exemption,
+                "exemptions": dict(tax_config.exemptions),
+                "vorabpauschale": tax_config.vorabpauschale,
+                "non_funds": sorted(tax_config.non_funds),
+            }
+        ),
+        "study": dict(study),
+    }
+    document = {**payload, "checksum_sha256": _checksum(payload)}
+    return _write_text(path, _canonical_json(document) + "\n")
+
+
+def load_momentum_report(path: str | Path) -> dict[str, Any]:
+    """Load a momentum report only if it verifies and has the right type."""
+    payload = _load_verified_report(path, "Momentum report")
+    if payload.get("report_type") != MOMENTUM_REPORT_TYPE:
+        raise BacktestReportError("Momentum report has an unexpected report type.")
     return payload
 
 

@@ -28,6 +28,9 @@ umgesetzt und ausgewertet, uncommittet.
 und Stage 5 ebenfalls (PR #5). Auf `claude/stops-and-rebalance-report`:
 Stage 6 (Not-Stop) und Stage 7 (Rebalancing-Report), PR offen.
 
+**2026-12-14:** Stage 4 (Momentum-Rotation) als reine Forschung umgesetzt
+und ausgewertet; nicht an Bot oder Ausführung angeschlossen.
+
 ## Vorbereitung
 
 - [x] Neuen Branch von `main` anlegen (`claude/roadmap-next-stages`). Der Branch
@@ -348,17 +351,125 @@ gleich gewichtet.
   Order-Status, Warnungen). Nur lesend, sieben neue Tests.
 - [x] Gemergte Branches der PRs #3 bis #8 auf GitHub gelöscht.
 
-## Stage 4: Momentum-Rotation (zurückgestellt)
+## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 
-Nach Stage 3b und 5 unwahrscheinlich lohnend: Sie handelt monatlich und
-zahlt damit genau die Steuern, die seltenes Umschichten spart.
+Erwartung vorab: unwahrscheinlich lohnend, weil sie monatlich handelt und
+damit genau die Steuern zahlt, die seltenes Umschichten spart.
 
+- [x] `backtesting/momentum.py`, nur Forschung: weder `main.py` noch `bot/`
+  noch die Ausführung nutzen es (ein Test prüft das). Am Schluss des ersten
+  Handelstags jedes Monats Rangfolge nach Rendite der letzten 6, 9 oder
+  12 Monate (126/189/252 Handelstage), die besten N gleich gewichtet,
+  absoluter Filter: ein Titel nur, wenn er mehr gebracht hat als Cash im
+  selben Zeitraum, sonst bleibt sein Anteil in Cash. Ausführung am nächsten
+  Eröffnungskurs mit derselben Simulation wie alle Portfolio-Backtests
+  (`_simulate` hat dafür nur einen optionalen Rebalancing-Kalender
+  bekommen); gehaltene Titel gehen dabei zurück auf 1/N.
+- [x] Statisches Portfolio (jährlich ab 3 Punkten) und Kaufen-und-Halten
+  laufen in derselben Funktion über dieselben Tage, mit denselben Kosten
+  und demselben Steuermodell inkl. Vorabpauschale. Das statische Portfolio
+  stimmt exakt mit `run_always_invested` überein (Test).
+- [x] CLI `python -m backtesting.cli momentum` mit `--costs-from` (Kosten aus
+  der Portfolio-Datei), Steuer-Optionen, Hälften-Vergleich, Bootstrap gegen
+  statisch (`--bootstrap-samples`) und verifiziertem Report. Höchstens zwölf
+  Varianten. 19 neue Tests: Rangfolge und Filter von Hand, Ausführung am
+  nächsten Eröffnungskurs, Gebühren, Steuer auf einen Verkauf mit Gewinn,
+  Cash bei fallendem Markt, Kausalität mit den Helfern aus
+  `test/test_backtesting/causality.py`.
+- [x] Parameter **vorher festgelegt** und klein gehalten: 6/9/12 Monate ×
+  Top 2/3, Filter „Cash“. Keine Optimierung; der Filter wurde erst danach
+  zur Kontrolle variiert.
+- [x] Auswertung: sechs US-ETFs in EUR (SPY, EFA, EEM, TLT, GLD, XLE; Daten
+  wie Stage 10), 01/2006–11/2026 (252 Tage Vorlauf für die längste
+  Rückschau, damit alle Varianten dieselben Tage handeln), 100.000 €,
+  Kosten aus `examples/portfolio.ucits.json` (0 % Gebühr, 0,1 % Slippage),
+  1 % Zins auf Cash, Steuer ohne Freibetrag mit Vorabpauschale,
+  Teilfreistellung 30 % für Aktien-ETFs, 0 % für TLT, GLD kein Fonds:
 
-- [ ] Portfolio-Strategie, die Gewichte über Titel hinweg vergibt: monatlich
-  die stärksten Anlageklassen der letzten 6–12 Monate, mit absolutem Filter
-  (Cash, wenn nichts steigt).
-- [ ] Größter Umbau der Liste, weil bisher jeder Titel für sich entscheidet.
-- [ ] Prüfung mit Walk-Forward, Bootstrap, US- und Euro-Daten.
+| Variante | ohne Steuer | mit Steuer | nach Endverkauf | max. DD | Sharpe | Umschlag p. a. | Fills | Steuer während | Steuer Endverkauf |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6 M, Top 2 | 7,65 % | 5,94 % | 5,97 % | 33,4 % | 0,41 | 307 % | 610 | 74.852 € | −2.194 € |
+| 6 M, Top 3 | 9,55 % | 7,62 % | 7,54 % | 21,9 % | 0,56 | 217 % | 808 | 93.774 € | 7.423 € |
+| 9 M, Top 2 | 9,82 % | 7,94 % | **7,86 %** | 23,5 % | 0,52 | 243 % | 598 | 94.824 € | 7.629 € |
+| 9 M, Top 3 | 8,74 % | 7,10 % | 7,04 % | **19,8 %** | 0,52 | 192 % | 809 | 76.882 € | 5.315 € |
+| 12 M, Top 2 | 9,74 % | 7,87 % | 7,81 % | 31,3 % | 0,51 | 220 % | 585 | 98.300 € | 5.340 € |
+| 12 M, Top 3 | 9,40 % | 7,68 % | 7,57 % | 26,2 % | 0,55 | 174 % | 810 | 84.957 € | 10.222 € |
+| statisch, jährlich ab 3 Punkten | 8,13 % | 7,87 % | 7,19 % | 28,6 % | 0,56 | 4 % | 31 | 23.460 € | 60.619 € |
+| Kaufen und Halten | 7,98 % | **7,96 %** | 7,05 % | 28,0 % | **0,57** | 1 % | 6 | 2.014 € | 80.481 € |
+
+„Mit Steuer“ heißt: einbehaltene Steuer ist aus dem Verlauf heraus, ohne
+Verkauf am Ende. Umschlag: halbe Summe aller Käufe und Verkäufe je Jahr im
+Verhältnis zum durchschnittlichen Vermögen. Das statische Portfolio liegt
+hier unter den 7,71 % aus Stage 10, weil es drei Monate später beginnt: Je
+nach Starttag zwischen 10/2005 und 03/2006 kommt es auf 7,2–7,7 % nach
+Endverkauf. Schon das ist so groß wie die meisten Abstände in der Tabelle.
+
+Hälften (mit Steuer, ohne Endverkauf, Teilung am 15.06.2016), p. a.:
+
+| Variante | 2006–2016 | 2016–2026 |
+|---|---:|---:|
+| 6 M, Top 2 | **7,94 %** | 3,98 % |
+| 6 M, Top 3 | 7,58 % | 7,67 % |
+| 9 M, Top 2 | 4,92 % | **11,04 %** |
+| 9 M, Top 3 | 5,91 % | 8,31 % |
+| 12 M, Top 2 | 6,33 % | 9,44 % |
+| 12 M, Top 3 | 7,50 % | 7,86 % |
+| statisch | 6,52 % | 9,08 % |
+| Kaufen und Halten | 6,26 % | 9,52 % |
+
+Bootstrap gegen statisch (2000 Stichproben, Blöcke 63 Tage, Seed 0, mit
+Steuer ohne Endverkauf; das begünstigt die aufgeschobene Steuer des
+statischen Portfolios um etwa 0,7 Punkte): Kein einziges der 18 Intervalle
+schließt null aus. Rendite −1,9 bis +0,1 Punkte mit Intervallen von etwa
+±4 bis ±6 Punkten (z. B. 9 M, Top 2: +0,1 [−4,9; +6,0], besser in 52 %),
+Sharpe −0,16 bis 0,00 (besser in 13–48 %), Drawdown −8,7 bis +4,8 Punkte
+(besser in 8–60 %). Zum Vergleich Kaufen und Halten gegen statisch: +0,1
+[−0,9; +1,1].
+
+Kontrollen (nicht zur Auswahl genutzt):
+
+- **US-Daten in USD**, sonst gleich: Mit Steuer ohne Endverkauf liegen fünf
+  von sechs Varianten unter statisch (6,0–7,5 gegen 7,3 %), nach Endverkauf
+  zwei darüber und vier darunter (6,0–7,5 gegen 6,7 %). Der Drawdown ist in USD
+  in fünf Varianten deutlich kleiner (21–27 gegen 39,5 %, weil 2008 in Cash,
+  Gold und Anleihen), aber auch das nicht signifikant.
+- **Filter:** „über null“ statt „über Cash“ ändert höchstens 0,15 Punkte.
+  Ganz ohne Filter liegen alle Varianten 0,1–1,2 Punkte höher (nach
+  Endverkauf 6,6–8,5 %); der Filter kostete hier also eher, als dass er
+  schützte.
+- **Auswahl nach der ersten Hälfte** (so etwas wie ein Walk-Forward mit zwei
+  Fenstern): Die beste Variante 2006–2016 (6 M, Top 2) war 2016–2026 mit
+  4,0 % die schlechteste, 5 Punkte hinter statisch.
+
+**Antwort:** Die Erwartung bestätigt sich im Ergebnis, aber nicht ganz aus
+dem erwarteten Grund. Vor Steuern liegen fünf von sechs Varianten 0,6 bis
+1,7 Punkte vor statisch. Die Steuer nimmt der Rotation aber 1,6 bis
+2,0 Punkte pro Jahr, dem statischen Portfolio nur 0,3 (ohne Verkauf) bzw.
+0,9 Punkte (mit Verkauf am Ende). Danach bleibt **kein belastbarer
+Unterschied**: Ohne Verkauf am Ende ist nur eine Rotation knapp besser als
+statisch (9 M, Top 2: 7,94 gegen 7,87 %), mit Verkauf am Ende liegen vier
+von sechs 0,4–0,7 Punkte vorn und zwei bis 1,2 Punkte dahinter. Die
+Bootstrap-Intervalle reichen etwa ±5 Punkte, die Rangfolge kippt zwischen den Hälften, und welche Variante
+gut ist, hängt an Zufällen von sechs Titeln und einer Krise. Dafür handelt
+die Rotation 600–800 Mal statt 31 Mal, braucht jeden Monat Orders und
+erzeugt jedes Jahr Steuerfälle. **Empfehlung: verwerfen.** Das statische,
+gleich gewichtete Portfolio mit jährlichem Band bleibt; die Rotation wird
+nicht an den Bot angeschlossen.
+
+Grenzen: US-ETFs in Euro statt der echten UCITS-Produkte (ab 2011 wären es
+nur 15 Jahre ohne 2008), Signal und Handel auf denselben Euro-Kursen,
+sechs Varianten plus Kontrollen auf denselben Daten, Steuermodell wie
+Stage 3b/5 (keine Ausschüttungen, keine Kirchensteuer).
+
+```bash
+.venv/bin/python -m backtesting.cli momentum \
+  --snapshots data/backtests/eur/spy-eur-1d.json,data/backtests/eur/efa-eur-1d.json,data/backtests/eur/eem-eur-1d.json,data/backtests/eur/tlt-eur-1d.json,data/backtests/eur/gld-eur-1d.json,data/backtests/eur/xle-eur-1d.json \
+  --costs-from examples/portfolio.ucits.json --cash-rate 0.01 \
+  --tax --tax-allowance 0 \
+  --tax-exemptions SPY-EUR=0.3,EFA-EUR=0.3,EEM-EUR=0.3,XLE-EUR=0.3,TLT-EUR=0 \
+  --tax-non-funds GLD-EUR --bootstrap-samples 2000 \
+  --report reports/momentum-eur.json
+```
 
 
 ## Offene Entscheidungen (beim Nutzer)

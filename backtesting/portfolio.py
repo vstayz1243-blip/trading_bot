@@ -449,7 +449,11 @@ def _simulate(
     portfolio_config: PortfolioConfig,
     backtest_config: BacktestConfig,
     tax_config: TaxConfig | None = None,
+    rebalance_indices: frozenset[int] | None = None,
 ) -> PortfolioRun:
+    # ``rebalance_indices`` (bar indices) replaces the every-N-bars schedule
+    # of ``portfolio_config``, e.g. for a rotation that rebalances on the
+    # bar after each of its monthly decisions (``backtesting.momentum``).
     tax = TaxAccount(tax_config) if tax_config is not None else None
     fee_rate = backtest_config.fee_rate
     slippage_rate = backtest_config.slippage_rate
@@ -528,10 +532,13 @@ def _simulate(
 
         opens = {asset: bars[index].open for asset, bars in aligned.items()}
         equity_open = cash + sum(liquidation(a, opens[a]) for a in aligned)
-        rebalance_day = (
-            rebalance_bars is not None
-            and (index - warmup_bars) % rebalance_bars == 0
-        )
+        if rebalance_indices is not None:
+            rebalance_day = index in rebalance_indices
+        else:
+            rebalance_day = (
+                rebalance_bars is not None
+                and (index - warmup_bars) % rebalance_bars == 0
+            )
 
         sells: list[tuple[str, float, str]] = []
         buys: list[tuple[str, float, str]] = []
