@@ -617,6 +617,19 @@ job that runs `main.py --once` on weekdays at 22:30 (`--time HH:MM`),
 The script refuses a checkout without the rebalancing bot, `portfolio.json`
 or `.venv`. Output goes to `reports/launchd-rebalance.log`.
 
+Network outages: if a run fails because the network is down (no WLAN,
+Trading 212 or Yahoo unreachable, an empty price download), the bot waits
+and tries again, by default twice after 15 minutes each (`--retries N`,
+`--retry-delay MINUTES`). Other errors, above all the DRY_RUN safety check,
+fail at once; DRY_RUN is checked again before every attempt. Every run
+writes `<report_dir>/run-status-<date>.json` (attempts, errors, journal,
+`orders_submitted: false`). After a final failure the bot shows a local macOS
+notification (`osascript`, nothing leaves the Mac; a no-op elsewhere) and
+`main.py --once` exits with code 1. `--notify-on-success` also notifies after a
+good run. The launchd job needs no change: the retries happen inside the one
+process it starts. If the Mac sleeps at 22:30, launchd starts the run when it
+wakes up; if it is switched off, that day's run is skipped.
+
 ### Weekly summary (read-only)
 
 `summary` condenses the verified `rebalance-<date>.json` plans in a report
@@ -769,7 +782,8 @@ marked `LIMITED` or `BLOCKED`, and the journal records the limits that
 applied) and writes a dry-run journal
 `<report_dir>/dry-run-<date>.json`. It refuses to run unless `DRY_RUN` is
 True, imports neither the broker client nor the order executor, reads no
-credentials and sends no order. `--once` runs it a single time now. The
+credentials and sends no order. `--once` runs it a single time now; a run
+that fails on a network outage is retried (see the launchd notes above). The
 single-stock limits `RISK_LIMITS` (500 / 1,000 EUR) stay unchanged for the LLM
 mode, order sizing, the execution layer and `--live-risk-limits`.
 

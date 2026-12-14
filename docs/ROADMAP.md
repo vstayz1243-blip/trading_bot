@@ -351,6 +351,13 @@ gleich gewichtet.
   und Dry-Run-Journale zusammen (Abweichung je Titel, nächster Termin,
   Order-Status, Warnungen). Nur lesend, sieben neue Tests.
 - [x] Gemergte Branches der PRs #3 bis #8 auf GitHub gelöscht.
+- [x] Netzwerkausfall (14.12.2026): Scheitert ein Lauf am Netz (kein WLAN,
+  Trading 212 oder Yahoo nicht erreichbar, leerer Kursabruf), versucht der
+  Bot es nach 15 Minuten erneut, höchstens zweimal (`--retries`,
+  `--retry-delay`). Andere Fehler und die DRY_RUN-Prüfung brechen sofort ab.
+  Jeder Lauf schreibt `run-status-<Datum>.json`; nach dem letzten
+  Fehlversuch kommt eine lokale macOS-Mitteilung, `--once` endet mit
+  Exit-Code 1. Der launchd-Job bleibt unverändert.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 
