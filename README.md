@@ -602,6 +602,29 @@ rebalancing is not due. With `"invest_cash": true` in the rule (or
 `--invest-cash`) the cash already in the holdings file is invested the same
 way on every run. Both options exist for `rebalance` and `refresh`.
 
+Tax-aware rebalancing (opt-in): `"hard_band": 0.05` in the rule of the
+portfolio file (the UCITS template sets it) changes what happens when the
+rebalancing is due. The cash and any deposit first buy the underweight
+assets; only an asset that still deviates more than the hard band afterwards
+causes a sale. An asset above it is sold back to its target; one below it is
+funded by selling the overweight assets with the lowest taxable gain per euro
+first (a loss first, then small gains). Lots cannot be picked: German brokers
+sell FIFO, so the ranking is per asset using the oldest lots. Without
+`hard_band` the plan is exactly the plain band rule. The hard band must be at
+least `band`; 5 points is a judgement call between the 3 and 10 points of the
+Stage 9 backtest (0.07 points p.a. apart), not an optimised value.
+
+Every sale shows its taxable gain (FIFO, after the partial exemption,
+`"exemption": 0.3` per equity fund, 0 by default) and its estimated tax; the
+plan and the dry-run journal show the total, the tax per order (scaled to the
+quantity left after the risk limits) and the allowance used before and left
+after the plan. The allowance (`"tax": {"allowance": 1000}`, 2000 for a joint
+account) used so far this year comes from `allowance_used` in the holdings
+file; with `"tax_year": 2026` there, a later year starts again at 0. It is
+not taken from the dry-run journals, because their orders were never
+executed: adding them up would count the same planned sale every day. Keep
+`allowance_used` in line with the broker's tax report by hand.
+
 Holdings from Trading 212 (read-only): with `"holdings_source": "trading212"`
 and a `"trading212": "IUSAd_EQ"` ticker for every asset, `main.py` reads the
 positions and available cash through `bot/t212_holdings.py`, a wrapper that

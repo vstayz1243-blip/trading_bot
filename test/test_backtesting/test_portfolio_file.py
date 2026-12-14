@@ -145,3 +145,32 @@ def test_invest_cash_buys_underweight_assets_before_the_rebalancing_is_due(tmp_p
 
     with pytest.raises(ValueError):
         load_portfolio_file(write_portfolio(tmp_path, rule={"invest_cash": "yes"}))
+
+
+def test_hard_band_turns_on_the_tax_aware_mode_and_is_reported(tmp_path):
+    assert load_portfolio_file(write_portfolio(tmp_path)).rule.hard_band is None
+    path = write_portfolio(
+        tmp_path, rule={"band": 0.03, "every_days": 365, "hard_band": 0.10}
+    )
+    portfolio = load_portfolio_file(path)
+    assert portfolio.rule.hard_band == 0.10
+
+    report_path, plan = run_refresh(portfolio, provider_factory=FakeProvider, now=lambda: NOW)
+
+    # 7000 A (+20 pts) is outside the hard band: sold back to target.
+    assert [(o.side, o.asset) for o in plan.orders] == [("SELL", "AAA.DE"), ("BUY", "BBB.DE")]
+    report = load_rebalance_report(report_path)
+    assert report["rule"]["hard_band"] == 0.10
+    assert report["orders"][0]["realised_gain"] == pytest.approx(plan.orders[0].realised_gain)
+    assert report["allowance_left"] == 0.0
+
+    for bad in ({"band": 0.05, "hard_band": 0.03}, {"hard_band": "wide"}):
+        with pytest.raises(ValueError):
+            load_portfolio_file(write_portfolio(tmp_path, rule=bad))
+
+
+def test_the_ucits_template_is_valid():
+    portfolio = load_portfolio_file("examples/portfolio.ucits.json")
+    assert portfolio.rule.hard_band is not None
+    assert portfolio.rule.hard_band >= portfolio.rule.band
+    assert portfolio.tax_config.allowance == 1000.0

@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -425,3 +426,36 @@ def test_the_bot_still_refuses_without_dry_run_with_portfolio_limits(tmp_path):
 def test_the_bot_rejects_unknown_limit_objects(tmp_path):
     with pytest.raises(TypeError):
         RebalanceBot(write_portfolio(tmp_path), limits=SimpleNamespace(max_order_value=1e9))
+
+
+def test_the_journal_records_the_estimated_tax_per_order(tmp_path):
+    sell = PlannedOrder("SELL", "A", 100.0, 10.0, 1000.0, 0.0, 20.0, 100.0)
+    plan = replace(
+        plan_with([sell], values={"A": 1000.0, "B": 0.0}),
+        estimated_tax=20.0,
+        rule=RebalanceRule(hard_band=0.05),
+        allowance_used=900.0,
+        allowance_left=0.0,
+    )
+    bot = RebalanceBot(
+        write_portfolio(tmp_path),
+        refresh=lambda portfolio: (tmp_path / "plan.json", plan),
+        limits=LIMITS,
+        clock=lambda: datetime(2026, 12, 9, 22, 30, tzinfo=timezone.utc),
+    )
+
+    journal = json.loads(bot.run_once().read_text())
+
+    # The sale is cut from 1000 to 500: half of its tax and gain remain.
+    (row,) = journal["orders"]
+    assert (row["status"], row["notional"]) == ("LIMITED", pytest.approx(500.0))
+    assert row["estimated_tax"] == pytest.approx(10.0)
+    assert row["realised_gain"] == pytest.approx(50.0)
+    assert journal["estimated_tax"] == 20.0  # the plan's total, as before
+    assert journal["estimated_tax_checked"] == pytest.approx(10.0)
+    assert journal["tax"] == {
+        "tax_aware": True,
+        "hard_band": 0.05,
+        "allowance_used": 900.0,
+        "allowance_left": 0.0,
+    }

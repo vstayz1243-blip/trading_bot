@@ -25,8 +25,12 @@ Weights left out are split equally among the assets without one.
 Vorabpauschale). Without a ``"tax"`` object no tax is estimated.
 ``"invest_cash": true`` lets cash in the holdings file (a savings plan
 deposit) buy the underweight assets on every run, not only when the
-rebalancing is due. Relative paths are resolved against the current
-working directory.
+rebalancing is due. ``"hard_band": 0.05`` in ``"rule"`` turns on the
+tax-aware mode (``backtesting/rebalance.py``): when due, cash buys first and
+only an asset still more than 5 points off its target causes a sale, from
+the assets with the lowest taxable gain per euro first. Without it the plain
+band rule applies. Relative paths are resolved against the current working
+directory.
 
 ``"holdings_source": "trading212"`` reads the positions and cash from
 Trading 212 instead (read-only, see ``bot/t212_holdings.py``); every asset
@@ -170,13 +174,15 @@ def _parse(data: dict[str, Any]) -> PortfolioFile:
         raise ValueError("holdings_source trading212 needs a trading212 ticker for every asset.")
 
     rule_data = data.get("rule") or {}
+    hard_band = rule_data.get("hard_band")
     rule = RebalanceRule(
         band=_number(rule_data.get("band", 0.03), "rule.band"),
         every_days=rule_data.get("every_days", 365),
         sells=rule_data.get("sells", True),
+        hard_band=None if hard_band is None else _number(hard_band, "rule.hard_band"),
     )
 
-    unknown_rule = set(rule_data) - {"band", "every_days", "sells", "invest_cash"}
+    unknown_rule = set(rule_data) - {"band", "every_days", "sells", "invest_cash", "hard_band"}
     if unknown_rule:
         raise ValueError(f"unknown rule options: {sorted(unknown_rule)}.")
     invest_cash = rule_data.get("invest_cash", False)

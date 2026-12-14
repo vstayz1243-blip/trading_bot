@@ -539,6 +539,7 @@ def save_rebalance_report(
             "band": plan.rule.band,
             "every_days": plan.rule.every_days,
             "sells": plan.rule.sells,
+            "hard_band": plan.rule.hard_band,
         },
         "backtest_config": _backtest_config_to_dict(backtest_config),
         "tax_config": None
@@ -557,6 +558,7 @@ def save_rebalance_report(
             "allowance_used": holdings.allowance_used,
             "loss_pot": holdings.loss_pot,
             "taxed_income": holdings.taxed_income,
+            "tax_year": holdings.tax_year,
             "lots": {
                 asset: [
                     {
@@ -594,10 +596,13 @@ def save_rebalance_report(
                 "notional": order.notional,
                 "fee": order.fee,
                 "estimated_tax": order.estimated_tax,
+                "realised_gain": order.realised_gain,
             }
             for order in plan.orders
         ],
         "estimated_tax": plan.estimated_tax,
+        "allowance_used": plan.allowance_used,
+        "allowance_left": plan.allowance_left,
         "contribution": plan.contribution,
         "cash_after": plan.cash_after,
     }

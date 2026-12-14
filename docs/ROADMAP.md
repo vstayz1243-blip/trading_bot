@@ -368,6 +368,28 @@ gleich gewichtet.
   Lauf prüft vorher dasselbe und warnt, ohne den Lauf zu blockieren; die
   Wochenübersicht listet die Lauf-Status und verpassten Werktage.
 
+## Stage 11: Steuerbewusstes Rebalancing und Sparplan im Bot
+
+- [x] Steuerbewusst (opt-in, `"hard_band"` in der Regel der Portfolio-Datei,
+  UCITS-Vorlage: 0,05): Ist das Rebalancing fällig, kaufen zuerst Cash und
+  Einzahlung die untergewichteten Titel. Verkauft wird nur, wenn danach ein
+  Titel noch mehr als das harte Band abweicht: darüber zurück aufs Ziel,
+  darunter finanziert aus den übergewichteten Titeln mit dem kleinsten
+  steuerpflichtigen Gewinn je Euro (Verlust zuerst). Ohne `hard_band` bleibt
+  der Plan exakt wie bisher. Die 5 Punkte liegen zwischen den 3 und 10
+  Punkten aus Stage 9 (0,07 Punkte p. a. Unterschied); sie sind nicht
+  eigens getestet.
+- [x] Steuer je Order und gesamt im Plan und im Dry-Run-Journal, dazu der
+  steuerpflichtige Gewinn je Verkauf (FIFO, nach Teilfreistellung) und der
+  Sparer-Pauschbetrag vorher und danach. `"tax_year"` im Bestand setzt den
+  verbrauchten Freibetrag im neuen Jahr auf null.
+- Einschränkungen: Lose lassen sich nicht wählen (FIFO ist in Deutschland
+  Pflicht), deshalb wird je Titel gerankt. Der verbrauchte Freibetrag kommt
+  aus `allowance_used` im Bestand, nicht aus den Dry-Run-Journalen, weil
+  deren Orders nie ausgeführt wurden; er muss von Hand zur
+  Steuerbescheinigung passen. Mit Trading-212-Bestand ist jede Position ein
+  Los zum Durchschnittspreis, die Steuer also nur grob.
+
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 
 Erwartung vorab: unwahrscheinlich lohnend, weil sie monatlich handelt und

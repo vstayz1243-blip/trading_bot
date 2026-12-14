@@ -84,6 +84,10 @@ class CheckedOrder:
     reason: str
     order_cap: float | None = None
     position_cap: float | None = None
+    # Planned tax and taxable gain of a sale, scaled to the checked quantity
+    # (an estimate: the allowance makes the tax not strictly proportional).
+    estimated_tax: float = 0.0
+    realised_gain: float = 0.0
 
 
 Limits = RiskLimits | PortfolioRiskLimits
@@ -178,6 +182,7 @@ def apply_risk_limits(
         if effective.blocked:
             quantity, reasons = 0.0, [f"blocked: {effective.blocked}"]
         quantity = min(quantity, floor_quantity(order.notional, order.price) or quantity)
+        share = quantity / order.quantity if order.quantity > 0 else 0.0
         if quantity <= 0:
             status = "BLOCKED"
         elif reasons:
@@ -196,6 +201,8 @@ def apply_risk_limits(
             reason=", ".join(reasons) or "within limits",
             order_cap=order_cap,
             position_cap=position_cap,
+            estimated_tax=getattr(order, "estimated_tax", 0.0) * share,
+            realised_gain=getattr(order, "realised_gain", 0.0) * share,
         )
 
     results: dict[int, CheckedOrder] = {}
@@ -340,6 +347,14 @@ class RebalanceBot:
             "due": plan.due,
             "reason": plan.reason,
             "estimated_tax": plan.estimated_tax,
+            # Tax of the orders as checked against the limits (estimate).
+            "estimated_tax_checked": sum(order.estimated_tax for order in checked),
+            "tax": {
+                "tax_aware": plan.rule.hard_band is not None,
+                "hard_band": plan.rule.hard_band,
+                "allowance_used": plan.allowance_used,
+                "allowance_left": plan.allowance_left,
+            },
             "risk_limits": limits_journal(plan, self.limits),
             "orders": [
                 {
@@ -354,6 +369,8 @@ class RebalanceBot:
                     "reason": order.reason,
                     "order_cap": order.order_cap,
                     "position_cap": order.position_cap,
+                    "estimated_tax": order.estimated_tax,
+                    "realised_gain": order.realised_gain,
                 }
                 for order in checked
             ],

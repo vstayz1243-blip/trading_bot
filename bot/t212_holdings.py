@@ -153,6 +153,7 @@ def holdings_from_trading212(
         allowance_used=base.allowance_used,
         loss_pot=base.loss_pot,
         taxed_income=base.taxed_income,
+        tax_year=base.tax_year,
     )
     return holdings, tuple(sorted(unmapped))
 
