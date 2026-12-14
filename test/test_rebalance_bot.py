@@ -223,3 +223,203 @@ def test_ok_quantities_are_rounded_to_the_precision():
 
     assert checked.status == "OK"
     assert checked.quantity == 33.33
+
+
+# Portfolio limits (20 % of the depot per order, target + 5 pp per position,
+# capped at 2,500 / 5,000 EUR), used by default by the rebalancing bot.
+
+from config.risk_limits import PORTFOLIO_RISK_LIMITS, RISK_LIMITS, PortfolioRiskLimits
+
+
+def portfolio_plan(equity, orders, values, target=1 / 6, stale=False, cash=None):
+    rows = tuple(
+        AssetRow(asset, 0.0, 10.0, value, 0.0, target, 0.0, 0.0)
+        for asset, value in values.items()
+    )
+    return RebalancePlan(
+        as_of=datetime(2026, 12, 14),
+        equity=equity,
+        cash=equity - sum(values.values()) if cash is None else cash,
+        due=True,
+        reason="Due",
+        rule=RebalanceRule(),
+        rows=rows,
+        orders=tuple(orders),
+        estimated_tax=0.0,
+        cash_after=0.0,
+        stale=stale,
+    )
+
+
+def test_the_bot_uses_the_portfolio_limits_by_default():
+    import inspect
+
+    default = inspect.signature(RebalanceBot.__init__).parameters["limits"].default
+    assert default is PORTFOLIO_RISK_LIMITS
+    assert inspect.signature(apply_risk_limits).parameters["limits"].default is PORTFOLIO_RISK_LIMITS
+
+
+def test_todays_all_cash_depot_is_rebalanced_in_one_run():
+    # Journal of 2026-12-14: 4,940.92 EUR cash, six targets of about 823 EUR.
+    assets = ["A", "B", "C", "D", "E", "F"]
+    plan = portfolio_plan(
+        4940.92,
+        [order("BUY", asset, 823.65 if asset < "E" else 823.16) for asset in assets],
+        {asset: 0.0 for asset in assets},
+    )
+
+    checked = apply_risk_limits(plan)
+
+    assert {c.status for c in checked} == {"OK"}
+    assert all(c.order_cap == pytest.approx(988.184) for c in checked)
+    assert all(c.position_cap == pytest.approx(4940.92 * (1 / 6 + 0.05)) for c in checked)
+
+
+@pytest.mark.parametrize(
+    ("equity", "planned", "expected"),
+    [
+        (5_000.0, 1_500.0, 1_000.0),  # 20 % of 5,000
+        (15_000.0, 3_000.0, 2_500.0),  # 20 % = 3,000, capped at 2,500
+        (50_000.0, 8_000.0, 2_500.0),  # capped at 2,500
+    ],
+)
+def test_orders_are_cut_to_twenty_percent_of_the_depot_up_to_the_cap(equity, planned, expected):
+    plan = portfolio_plan(
+        equity,
+        [order("SELL", "A", planned), order("BUY", "B", planned)],
+        {"A": planned * 2, "B": 0.0},
+        target=0.5,
+    )
+
+    sell, buy = apply_risk_limits(plan)
+
+    assert (sell.status, sell.notional) == ("LIMITED", pytest.approx(expected))
+    assert (buy.status, buy.notional) == ("LIMITED", pytest.approx(expected))
+    assert f"max_order_value {expected:g}" in buy.reason
+
+
+def test_a_buy_may_not_lift_a_position_above_target_plus_five_points():
+    # 10,000 depot, target 1/6: the position may reach 2,166.67 EUR.
+    plan = portfolio_plan(10_000.0, [order("BUY", "A", 1_000.0)], {"A": 1_800.0})
+
+    (buy,) = apply_risk_limits(plan)
+
+    assert buy.status == "LIMITED"
+    assert buy.notional == pytest.approx(10_000.0 * (1 / 6 + 0.05) - 1_800.0, abs=1e-3)
+    assert "max_position_value" in buy.reason
+
+
+def test_the_position_cap_stops_at_five_thousand_eur():
+    plan = portfolio_plan(100_000.0, [order("BUY", "A", 2_000.0)], {"A": 4_000.0})
+
+    (buy,) = apply_risk_limits(plan)
+
+    assert buy.position_cap == 5_000.0
+    assert buy.notional == pytest.approx(1_000.0)
+
+
+@pytest.mark.parametrize(
+    ("equity", "stale", "why"),
+    [
+        (10_000.0, True, "stale prices"),
+        (float("nan"), False, "depot value unknown"),
+        (0.0, False, "depot value unknown"),
+        (-5.0, False, "depot value unknown"),
+    ],
+)
+def test_portfolio_limits_fail_closed(equity, stale, why):
+    plan = portfolio_plan(
+        equity,
+        [order("SELL", "A", 100.0), order("BUY", "B", 100.0)],
+        {"A": 1_000.0, "B": 0.0},
+        stale=stale,
+        cash=1_000.0,
+    )
+
+    checked = apply_risk_limits(plan)
+
+    assert all(c.status == "BLOCKED" and c.quantity == 0.0 for c in checked)
+    assert all(why in c.reason for c in checked)
+
+
+def test_fixed_limits_still_work_as_before_and_ignore_the_depot_value():
+    plan = portfolio_plan(1e9, [order("BUY", "A", 5_000.0)], {"A": 0.0}, target=1.0)
+
+    (buy,) = apply_risk_limits(plan, RISK_LIMITS)
+
+    assert RISK_LIMITS.max_order_value == 500.0
+    assert RISK_LIMITS.max_position_value == 1000.0
+    assert buy.notional == pytest.approx(500.0)
+    assert buy.order_cap == 500.0 and buy.position_cap == 1000.0
+
+
+def test_no_order_exceeds_its_caps_or_the_cash(tmp_path):
+    import random
+
+    rng = random.Random(7)
+    for _ in range(200):
+        equity = rng.uniform(1_000.0, 200_000.0)
+        values = {asset: rng.uniform(0.0, equity / 4) for asset in "ABCD"}
+        cash = max(equity - sum(values.values()), 0.0)
+        orders = [
+            order(rng.choice(["BUY", "SELL"]), asset, rng.uniform(1.0, equity / 2))
+            for asset in "ABCD"
+        ]
+        plan = portfolio_plan(equity, orders, values, target=0.25, cash=cash)
+        checked = apply_risk_limits(plan)
+        order_cap = PORTFOLIO_RISK_LIMITS.order_cap(equity)
+        spend = 0.0
+        freed = 0.0
+        for c in checked:
+            assert c.notional <= min(c.planned_notional, order_cap) + 1e-6
+            if c.side == "BUY":
+                if c.notional > 0:
+                    assert values[c.asset] + c.notional <= c.position_cap + 1e-6
+                spend += c.notional
+            else:
+                freed += c.notional
+        assert spend <= cash + freed + 1e-6
+
+
+def test_the_journal_records_the_limits_that_applied(tmp_path):
+    plan = portfolio_plan(
+        4_000.0, [order("BUY", "A", 2_000.0)], {"A": 0.0, "B": 0.0}, target=0.5
+    )
+    bot = RebalanceBot(
+        write_portfolio(tmp_path),
+        refresh=lambda portfolio: (tmp_path / "plan.json", plan),
+        clock=lambda: datetime(2026, 12, 14, 22, 30, tzinfo=timezone.utc),
+    )
+
+    journal = json.loads(bot.run_once().read_text())
+
+    assert journal["dry_run"] is True and journal["orders_submitted"] is False
+    limits = journal["risk_limits"]
+    assert limits["type"] == "portfolio"
+    assert (limits["max_order_pct"], limits["max_position_over_target"]) == (0.2, 0.05)
+    assert limits["order_cap"] == pytest.approx(800.0)
+    assert limits["position_caps"]["A"] == pytest.approx(2_200.0)
+    assert limits["blocked"] is None
+    (row,) = journal["orders"]
+    assert (row["status"], row["notional"]) == ("LIMITED", pytest.approx(800.0))
+    assert row["order_cap"] == pytest.approx(800.0)
+    assert row["position_cap"] == pytest.approx(2_200.0)
+
+
+def test_the_bot_still_refuses_without_dry_run_with_portfolio_limits(tmp_path):
+    calls = []
+    bot = RebalanceBot(
+        write_portfolio(tmp_path),
+        refresh=lambda portfolio: calls.append(portfolio),
+        limits=PortfolioRiskLimits(),
+        settings=SimpleNamespace(dry_run=False),
+    )
+
+    with pytest.raises(RuntimeError, match="Dry-Run"):
+        bot.run_once()
+    assert calls == []
+
+
+def test_the_bot_rejects_unknown_limit_objects(tmp_path):
+    with pytest.raises(TypeError):
+        RebalanceBot(write_portfolio(tmp_path), limits=SimpleNamespace(max_order_value=1e9))

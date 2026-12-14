@@ -760,12 +760,18 @@ python main.py --portfolio portfolio.json
 
 By default `main.py` starts the daily rebalancing bot (`bot/rebalance_bot.py`):
 on weekdays at `--run-at` (default 22:30 local time, after the Xetra close) it
-runs `refresh` for the portfolio file, cuts every planned order to the central
-`RISK_LIMITS` (`max_order_value`, `max_position_value`; cut orders are marked
-`LIMITED` or `BLOCKED`) and writes a dry-run journal
+runs `refresh` for the portfolio file, cuts every planned order to the
+portfolio limits `PORTFOLIO_RISK_LIMITS` (`config/risk_limits.py`: at most
+20 % of the depot value per order, capped at 2,500 EUR, and no buy above the
+target weight + 5 points of the depot value, capped at 5,000 EUR; with stale
+prices or an unusable depot value every order is `BLOCKED`; cut orders are
+marked `LIMITED` or `BLOCKED`, and the journal records the limits that
+applied) and writes a dry-run journal
 `<report_dir>/dry-run-<date>.json`. It refuses to run unless `DRY_RUN` is
 True, imports neither the broker client nor the order executor, reads no
-credentials and sends no order. `--once` runs it a single time now.
+credentials and sends no order. `--once` runs it a single time now. The
+single-stock limits `RISK_LIMITS` (500 / 1,000 EUR) stay unchanged for the LLM
+mode, order sizing, the execution layer and `--live-risk-limits`.
 
 `python main.py --mode llm` starts the previous LLM-agent bot for one ticker
 (`--ticker`, default `AAPL_US_EQ`; `--interval`, default 300 seconds), also

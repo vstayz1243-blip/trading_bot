@@ -11,10 +11,14 @@ Safety:
 - Orders are never sent. The bot refuses to run unless ``SETTINGS.dry_run``
   is True, and it imports neither the broker client nor the order
   executor.
-- Every planned order passes the central ``RISK_LIMITS``: no order above
-  ``max_order_value`` and no buy that lifts a position above
-  ``max_position_value``. Orders the limits cut are marked ``LIMITED`` or
-  ``BLOCKED`` in the journal.
+- Every planned order passes the portfolio limits
+  ``PORTFOLIO_RISK_LIMITS``: no order above a share of the depot value
+  (capped in EUR) and no buy that lifts a position above its target weight
+  plus a margin (capped in EUR). With stale prices or an unusable depot
+  value every order is ``BLOCKED`` (fail closed). The single-stock
+  ``RISK_LIMITS`` can still be passed and work as before. Orders the limits
+  cut are marked ``LIMITED`` or ``BLOCKED`` in the journal, together with
+  the limits that applied.
 - Holdings come from the hand-kept JSON file, or with an injected
   ``holdings_loader`` from Trading 212 through a read-only wrapper
   (``bot/t212_holdings.py``); this module itself reads no credentials.
@@ -35,7 +39,11 @@ from typing import Any
 from backtesting.cli import run_refresh
 from backtesting.portfolio_file import load_portfolio_file
 from backtesting.rebalance import RebalancePlan
-from config.risk_limits import RISK_LIMITS, RiskLimits
+from config.risk_limits import (
+    PORTFOLIO_RISK_LIMITS,
+    PortfolioRiskLimits,
+    RiskLimits,
+)
 from config.settings import SETTINGS
 
 logger = logging.getLogger(__name__)
@@ -54,18 +62,90 @@ class CheckedOrder:
     price: float
     status: str  # OK, LIMITED or BLOCKED
     reason: str
+    order_cap: float | None = None
+    position_cap: float | None = None
+
+
+Limits = RiskLimits | PortfolioRiskLimits
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveLimits:
+    """The caps that apply to one plan, in EUR."""
+
+    order_cap: float
+    position_caps: dict[str, float]
+    blocked: str | None = None  # reason to block every order (fail closed)
+
+    def position_cap(self, asset: str) -> float:
+        return self.position_caps.get(asset, 0.0)
+
+
+def effective_limits(plan: RebalancePlan, limits: Limits) -> EffectiveLimits:
+    """Resolve ``limits`` to EUR caps for ``plan``.
+
+    Fixed ``RiskLimits`` apply as they are. ``PortfolioRiskLimits`` depend on
+    the depot value of the plan; with stale prices or an unusable depot value
+    they block every order instead of guessing.
+    """
+    if isinstance(limits, RiskLimits):
+        return EffectiveLimits(
+            limits.max_order_value,
+            {row.asset: limits.max_position_value for row in plan.rows},
+        )
+    if not isinstance(limits, PortfolioRiskLimits):
+        raise TypeError("limits must be RiskLimits or PortfolioRiskLimits.")
+    blocked = None
+    if plan.stale:
+        blocked = "stale prices"
+    elif limits.order_cap(plan.equity) <= 0:
+        blocked = "depot value unknown"
+    if blocked:
+        return EffectiveLimits(0.0, {row.asset: 0.0 for row in plan.rows}, blocked)
+    return EffectiveLimits(
+        limits.order_cap(plan.equity),
+        {row.asset: limits.position_cap(plan.equity, row.target_weight) for row in plan.rows},
+    )
+
+
+def limits_journal(plan: RebalancePlan, limits: Limits) -> dict[str, Any]:
+    """Configuration and resolved caps of ``limits`` for the journal."""
+    effective = effective_limits(plan, limits)
+    if isinstance(limits, RiskLimits):
+        config = {
+            "type": "fixed",
+            "max_order_value": limits.max_order_value,
+            "max_position_value": limits.max_position_value,
+        }
+    else:
+        config = {
+            "type": "portfolio",
+            "max_order_pct": limits.max_order_pct,
+            "max_position_over_target": limits.max_position_over_target,
+            "max_order_value": limits.max_order_value,
+            "max_position_value": limits.max_position_value,
+        }
+    return {
+        **config,
+        "equity": plan.equity,
+        "order_cap": effective.order_cap,
+        "position_caps": dict(effective.position_caps),
+        "blocked": effective.blocked,
+    }
 
 
 def apply_risk_limits(
-    plan: RebalancePlan, limits: RiskLimits = RISK_LIMITS
+    plan: RebalancePlan, limits: Limits = PORTFOLIO_RISK_LIMITS
 ) -> tuple[CheckedOrder, ...]:
-    """Cut each planned order to the central risk limits.
+    """Cut each planned order to the risk limits.
 
     Sales come first. When a sale is cut, it frees less cash than the plan
     assumed, so the buys are then scaled down to the cash that the cut
     sales (plus the cash and deposit of the plan) actually provide.
     """
     values = {row.asset: row.value for row in plan.rows}
+    effective = effective_limits(plan, limits)
+    order_cap = effective.order_cap
     step = 10 ** -limits.quantity_precision
 
     def floor_quantity(notional: float, price: float) -> float:
@@ -74,7 +154,9 @@ def apply_risk_limits(
         quantity = math.floor(notional / price / step + 1e-9) * step
         return round(quantity, limits.quantity_precision)
 
-    def checked_order(order, quantity, reasons) -> CheckedOrder:
+    def checked_order(order, quantity, reasons, position_cap=None) -> CheckedOrder:
+        if effective.blocked:
+            quantity, reasons = 0.0, [f"blocked: {effective.blocked}"]
         quantity = min(quantity, floor_quantity(order.notional, order.price) or quantity)
         if quantity <= 0:
             status = "BLOCKED"
@@ -92,6 +174,8 @@ def apply_risk_limits(
             price=order.price,
             status=status,
             reason=", ".join(reasons) or "within limits",
+            order_cap=order_cap,
+            position_cap=position_cap,
         )
 
     results: dict[int, CheckedOrder] = {}
@@ -100,9 +184,9 @@ def apply_risk_limits(
         if order.side != "SELL":
             continue
         reasons = []
-        notional = min(order.notional, limits.max_order_value)
+        notional = min(order.notional, order_cap)
         if notional < order.notional:
-            reasons.append(f"max_order_value {limits.max_order_value:g}")
+            reasons.append(f"max_order_value {order_cap:g}")
         checked = checked_order(order, floor_quantity(notional, order.price), reasons)
         results[index] = checked
         share = checked.notional / order.notional if order.notional > 0 else 0.0
@@ -113,27 +197,30 @@ def apply_risk_limits(
         if order.side != "BUY":
             continue
         reasons = []
-        notional = min(order.notional, limits.max_order_value)
+        notional = min(order.notional, order_cap)
         if notional < order.notional:
-            reasons.append(f"max_order_value {limits.max_order_value:g}")
-        room = max(limits.max_position_value - values.get(order.asset, 0.0), 0.0)
+            reasons.append(f"max_order_value {order_cap:g}")
+        position_cap = effective.position_cap(order.asset)
+        room = max(position_cap - values.get(order.asset, 0.0), 0.0)
         if notional > room:
             notional = room
-            reasons.append(f"max_position_value {limits.max_position_value:g}")
-        buys.append((index, order, notional, reasons))
+            reasons.append(f"max_position_value {position_cap:g}")
+        buys.append((index, order, notional, reasons, position_cap))
 
     fee_rate = {
         index: (order.fee / order.notional if order.notional > 0 else 0.0)
-        for index, order, _, _ in buys
+        for index, order, _, _, _ in buys
     }
-    needed = sum(notional * (1 + fee_rate[index]) for index, _, notional, _ in buys)
+    needed = sum(notional * (1 + fee_rate[index]) for index, _, notional, _, _ in buys)
     budget = max(cash, 0.0)
     scale = min(1.0, budget / needed) if needed > 0 else 1.0
-    for index, order, notional, reasons in buys:
+    for index, order, notional, reasons, position_cap in buys:
         if scale < 1.0 - 1e-12:
             notional *= scale
             reasons = reasons + ["cash after limited sales"]
-        results[index] = checked_order(order, floor_quantity(notional, order.price), reasons)
+        results[index] = checked_order(
+            order, floor_quantity(notional, order.price), reasons, position_cap
+        )
 
     return tuple(results[index] for index in range(len(plan.orders)))
 
@@ -156,13 +243,15 @@ class RebalanceBot:
         *,
         refresh: Callable[..., tuple[Path, RebalancePlan]] = run_refresh,
         holdings_loader: Callable[[], Any] | None = None,
-        limits: RiskLimits = RISK_LIMITS,
+        limits: Limits = PORTFOLIO_RISK_LIMITS,
         settings: Any = SETTINGS,
         clock: Callable[[], datetime] = datetime.now,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         if not isinstance(run_at, time):
             raise TypeError("run_at must be a datetime.time.")
+        if not isinstance(limits, (RiskLimits, PortfolioRiskLimits)):
+            raise TypeError("limits must be RiskLimits or PortfolioRiskLimits.")
         self.portfolio_path = Path(portfolio_path)
         self.run_at = run_at
         self.refresh = refresh
@@ -214,10 +303,7 @@ class RebalanceBot:
             "due": plan.due,
             "reason": plan.reason,
             "estimated_tax": plan.estimated_tax,
-            "risk_limits": {
-                "max_order_value": self.limits.max_order_value,
-                "max_position_value": self.limits.max_position_value,
-            },
+            "risk_limits": limits_journal(plan, self.limits),
             "orders": [
                 {
                     "side": order.side,
@@ -229,6 +315,8 @@ class RebalanceBot:
                     "price": order.price,
                     "status": order.status,
                     "reason": order.reason,
+                    "order_cap": order.order_cap,
+                    "position_cap": order.position_cap,
                 }
                 for order in checked
             ],

@@ -269,9 +269,10 @@ die Streuung selbst der Schutz.
 - [x] 17 neue Tests, darunter: Bot verweigert den Lauf ohne `DRY_RUN`,
   importiert weder Broker noch Executor, Orders halten die Limits ein.
 
-Hinweis: Mit den heutigen Limits (500 € pro Order, 1.000 € pro Position)
-kürzt der Bot die Orders eines echten Portfolios stark. Das ist gewollt;
-die Limits bleiben unverändert, bis du anders entscheidest.
+Hinweis: Mit den damaligen Limits (500 € pro Order, 1.000 € pro Position)
+kürzte der Bot die Orders eines echten Portfolios stark. Seit dem
+14.12.2026 nutzt der Rebalancing-Bot eigene Portfolio-Limits (siehe
+„Offene Entscheidungen“, Punkt 2).
 
 ## Stage 9: Sparplan, Trading-212-Bestand, täglicher Lauf (erledigt, PR #8)
 
@@ -481,9 +482,14 @@ Stage 3b/5 (keine Ausschüttungen, keine Kirchensteuer).
    Seit 2019 laufen beide fast gleich: Korrelation der Tagesrenditen 0,996,
    8,4 gegenüber 8,1 % p. a., Tracking Error 1,5 %. Die Yahoo-Daten von IBC3
    aus dem Auflagejahr 2018 sind lückenhaft und taugen nicht für Backtests.
-2. **Risiko-Limits für das Portfolio:** `MAX_ORDER_VALUE` (500 €) und
-   `MAX_POSITION_VALUE` (1.000 €) passen zu einer Einzelaktie, nicht zu
-   einem ganzen Portfolio. Ändern nur mit ausdrücklicher Freigabe.
+2. **Risiko-Limits für das Portfolio (entschieden 2026-12-14):** Der
+   Rebalancing-Bot nutzt eigene `PORTFOLIO_RISK_LIMITS`: höchstens 20 % des
+   Depotwerts pro Order (max. 2.500 €) und Zielgewicht + 5 Punkte pro
+   Position (max. 5.000 €). Bei veralteten Kursen oder unbrauchbarem
+   Depotwert wird jede Order blockiert. `MAX_ORDER_VALUE` (500 €) und
+   `MAX_POSITION_VALUE` (1.000 €) bleiben für den LLM-Modus und die
+   Ausführungsschicht unverändert. Rechnung:
+   `docs/proposals/risk-limits-2026-12-14.md`.
 3. **Tägliches Signal-Tracking:** Geplanter Lauf des Signal-Reports? Nur mit
    ausdrücklicher Freigabe, weil es eine dauerhafte Einrichtung ist.
 
@@ -491,5 +497,6 @@ Stage 3b/5 (keine Ausschüttungen, keine Kirchensteuer).
 
 - `DRY_RUN` bleibt `True`; es werden keine Orders gesendet.
 - Risiko-Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`) und
-  Ausführungssicherungen bleiben unverändert.
+  Ausführungssicherungen bleiben unverändert. Die Portfolio-Limits des
+  Rebalancing-Bots ändern sich nur mit ausdrücklicher Freigabe.
 - Commit und Push nur nach ausdrücklicher Freigabe.
