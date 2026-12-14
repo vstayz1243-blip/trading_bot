@@ -624,6 +624,28 @@ fail verification are skipped and counted under the warnings, as are stale
 data and assets outside the band. It only reads files: no broker is
 contacted and no order is submitted.
 
+A `{date}` in the `--out` path becomes the last day of the period
+(`YYYY-MM-DD`), so `--out reports/rebalance/weekly-summary-{date}.md` keeps
+one file per week instead of overwriting the previous one.
+
+Weekly run on macOS (not installed by default): `scripts/summary_launchd.sh`
+is a launchd template like `scripts/rebalance_launchd.sh`. It runs the
+summary above with `--days 7` and
+`--out reports/rebalance/weekly-summary-{date}.md` on Fridays at 23:00,
+after the daily 22:30 run (`--time HH:MM` changes it):
+
+```bash
+scripts/summary_launchd.sh --print      # show the plist, change nothing
+scripts/summary_launchd.sh --install    # install com.tradingbot.weekly-summary
+scripts/summary_launchd.sh --uninstall  # remove it again
+```
+
+`--install` writes `~/Library/LaunchAgents/com.tradingbot.weekly-summary.plist`
+for the current user; nothing is installed until you run it. The script
+refuses a checkout without the summary command or `.venv`, and only notes a
+missing `reports/rebalance`. Console output goes to
+`reports/launchd-weekly-summary.log`. The job is read-only like `summary`.
+
 ### Signal report (read-only)
 
 `signals` evaluates the portfolio backtest's decision rule at the last bar

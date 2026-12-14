@@ -75,6 +75,7 @@ BOOTSTRAP_COMMAND = "bootstrap"
 REBALANCE_COMMAND = "rebalance"
 REFRESH_COMMAND = "refresh"
 SUMMARY_COMMAND = "summary"
+SUMMARY_DATE_PLACEHOLDER = "{date}"
 
 
 class HistoricalDataProvider(Protocol):
@@ -1508,16 +1509,35 @@ def build_summary_parser() -> argparse.ArgumentParser:
         "--report-dir", type=Path, required=True, help="Directory with rebalance-*.json."
     )
     parser.add_argument("--days", type=int, default=7, help="Days to summarize (default 7).")
-    parser.add_argument("--out", type=Path, help="Also write the Markdown to this file.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help=(
+            "Also write the Markdown to this file. "
+            f"{SUMMARY_DATE_PLACEHOLDER} in the path becomes the last day of the "
+            "period (YYYY-MM-DD), e.g. reports/rebalance/weekly-summary-{date}.md."
+        ),
+    )
     return parser
 
 
+def resolve_summary_out(out: Path, end: date) -> Path:
+    """Replace ``{date}`` in ``out`` with ``end`` as YYYY-MM-DD."""
+    return Path(str(out).replace(SUMMARY_DATE_PLACEHOLDER, end.isoformat()))
+
+
 def run_summary_cli(args: argparse.Namespace, today: date | None = None) -> str:
-    """Render the summary of ``args.report_dir``; write it to ``args.out``."""
+    """Render the summary of ``args.report_dir``; write it to ``args.out``.
+
+    A ``{date}`` placeholder in ``args.out`` is resolved to the last day of
+    the period, and ``args.out`` is updated to the path actually written.
+    """
     from backtesting.summary import render_markdown, summarize_reports
 
-    markdown = render_markdown(summarize_reports(args.report_dir, args.days, today))
+    summary = summarize_reports(args.report_dir, args.days, today)
+    markdown = render_markdown(summary)
     if args.out is not None:
+        args.out = resolve_summary_out(args.out, summary.end)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(markdown, encoding="utf-8")
     return markdown

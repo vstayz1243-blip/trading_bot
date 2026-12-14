@@ -218,6 +218,36 @@ def test_summary_command_prints_and_writes_markdown(tmp_path, capsys):
         main(["summary", "--report-dir", str(tmp_path), "--days", "0"])
 
 
+def test_summary_out_date_placeholder_becomes_the_last_day_of_the_period(tmp_path):
+    from backtesting.cli import build_summary_parser, run_summary_cli
+
+    write_plan(tmp_path, TODAY - timedelta(days=1))
+    pattern = tmp_path / "weekly" / "weekly-summary-{date}.md"
+    args = build_summary_parser().parse_args(
+        ["--report-dir", str(tmp_path), "--days", "7", "--out", str(pattern)]
+    )
+
+    markdown = run_summary_cli(args, today=TODAY)
+
+    expected = tmp_path / "weekly" / f"weekly-summary-{TODAY.isoformat()}.md"
+    assert args.out == expected
+    assert expected.read_text(encoding="utf-8") == markdown
+    assert not pattern.exists()
+
+
+def test_summary_command_reports_the_resolved_out_path(tmp_path, capsys):
+    from backtesting.cli import main
+
+    write_plan(tmp_path, date.today() - timedelta(days=1))
+    pattern = tmp_path / "weekly-summary-{date}.md"
+
+    assert main(["summary", "--report-dir", str(tmp_path), "--out", str(pattern)]) == 0
+
+    expected = tmp_path / f"weekly-summary-{date.today().isoformat()}.md"
+    assert expected.is_file()
+    assert f"Summary written: {expected}" in capsys.readouterr().out
+
+
 def test_module_does_not_import_broker_or_execution_code():
     source = Path(__file__).resolve().parents[2] / "backtesting" / "summary.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
