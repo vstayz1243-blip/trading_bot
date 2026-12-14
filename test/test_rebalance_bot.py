@@ -9,6 +9,7 @@ import pytest
 
 from backtesting.rebalance import AssetRow, PlannedOrder, RebalancePlan, RebalanceRule
 from bot.rebalance_bot import RebalanceBot, apply_risk_limits, next_run
+from bot.run_guard import NullNotifier
 from config.risk_limits import RiskLimits
 
 LIMITS = RiskLimits(max_order_value=500.0, max_position_value=1000.0)
@@ -141,6 +142,7 @@ def test_the_loop_waits_for_the_run_time_and_survives_a_failed_run(tmp_path):
         refresh=failing_refresh,
         clock=lambda: datetime(2026, 12, 10, 22, 0),
         sleep=fake_sleep,
+        notifier=NullNotifier(),  # no real macOS notification from a test
     )
 
     with pytest.raises(asyncio.CancelledError):

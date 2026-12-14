@@ -15,6 +15,10 @@ Safety:
   ``max_order_value`` and no buy that lifts a position above
   ``max_position_value``. Orders the limits cut are marked ``LIMITED`` or
   ``BLOCKED`` in the journal.
+- A run that fails on a network outage is retried after a delay
+  (``bot/run_guard.py``); other errors, above all the dry-run check, fail at
+  once. The outcome goes to ``<report_dir>/run-status-<date>.json``; a final
+  failure also shows a local macOS notification.
 - Holdings come from the hand-kept JSON file, or with an injected
   ``holdings_loader`` from Trading 212 through a read-only wrapper
   (``bot/t212_holdings.py``); this module itself reads no credentials.
@@ -36,6 +40,17 @@ from backtesting.cli import run_refresh
 from backtesting.portfolio_file import load_portfolio_file
 from backtesting.rebalance import RebalancePlan
 from config.risk_limits import RISK_LIMITS, RiskLimits
+from bot.run_guard import (
+    DEFAULT_RETRIES,
+    DEFAULT_RETRY_DELAY_MINUTES,
+    NOTIFICATION_TITLE,
+    MacNotifier,
+    Notifier,
+    attempt_record,
+    is_transient,
+    safe_notify,
+    write_run_status,
+)
 from config.settings import SETTINGS
 
 logger = logging.getLogger(__name__)
@@ -160,9 +175,22 @@ class RebalanceBot:
         settings: Any = SETTINGS,
         clock: Callable[[], datetime] = datetime.now,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        retries: int = DEFAULT_RETRIES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_MINUTES * 60,
+        notifier: Notifier | None = None,
+        notify_on_success: bool = False,
     ) -> None:
         if not isinstance(run_at, time):
             raise TypeError("run_at must be a datetime.time.")
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            raise ValueError("retries must be a non-negative integer.")
+        if (
+            isinstance(retry_delay, bool)
+            or not isinstance(retry_delay, (int, float))
+            or not math.isfinite(retry_delay)
+            or retry_delay < 0
+        ):
+            raise ValueError("retry_delay must be a non-negative number of seconds.")
         self.portfolio_path = Path(portfolio_path)
         self.run_at = run_at
         self.refresh = refresh
@@ -171,6 +199,10 @@ class RebalanceBot:
         self.settings = settings
         self.clock = clock
         self.sleep = sleep
+        self.retries = retries
+        self.retry_delay = float(retry_delay)
+        self.notifier = MacNotifier() if notifier is None else notifier
+        self.notify_on_success = notify_on_success
 
     def _check_dry_run(self) -> None:
         if getattr(self.settings, "dry_run", None) is not True:
@@ -239,6 +271,74 @@ class RebalanceBot:
         logger.info("Dry-Run-Journal: %s", path)
         return path
 
+    async def run_guarded(self) -> Path:
+        """Run once; retry network failures, record and report the outcome.
+
+        Returns the journal path. After the last failed attempt the error is
+        raised again, once the status file is written and the notification
+        is sent.
+        """
+        day = self.clock()
+        attempts: list[dict[str, Any]] = []
+        for number in range(1, self.retries + 2):
+            started = self.clock()
+            try:
+                # run_once checks DRY_RUN itself, so every attempt does.
+                path = await asyncio.to_thread(self.run_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                attempts.append(attempt_record(number, started, self.clock(), exc))
+                if is_transient(exc) and number <= self.retries:
+                    logger.warning(
+                        "Lauf %d fehlgeschlagen (Netzwerk: %s). Neuer Versuch in %.0f Minuten.",
+                        number,
+                        type(exc).__name__,
+                        self.retry_delay / 60,
+                    )
+                    await self.sleep(self.retry_delay)
+                    continue
+                self._finish(day, attempts, None, exc)
+                raise
+            attempts.append(attempt_record(number, started, self.clock(), None))
+            self._finish(day, attempts, path, None)
+            return path
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _finish(
+        self,
+        day: datetime,
+        attempts: list[dict[str, Any]],
+        journal: Path | None,
+        error: BaseException | None,
+    ) -> None:
+        status_path = None
+        try:
+            report_dir = load_portfolio_file(self.portfolio_path).report_dir
+            status_path = write_run_status(report_dir, day, attempts, journal)
+            logger.info("Lauf-Status: %s", status_path)
+        except Exception:  # noqa: BLE001 - must not mask the run's own outcome
+            logger.warning("Lauf-Status konnte nicht geschrieben werden.", exc_info=True)
+        if error is not None:
+            logger.error(
+                "Rebalancing-Lauf nach %d Versuch(en) fehlgeschlagen: %s: %s",
+                len(attempts),
+                type(error).__name__,
+                error,
+            )
+            safe_notify(
+                self.notifier,
+                NOTIFICATION_TITLE,
+                f"Dry-Run-Lauf fehlgeschlagen nach {len(attempts)} Versuch(en): "
+                f"{type(error).__name__}: {error}",
+            )
+        elif self.notify_on_success:
+            safe_notify(
+                self.notifier,
+                NOTIFICATION_TITLE,
+                f"Dry-Run-Lauf erfolgreich ({len(attempts)} Versuch(e)).",
+            )
+
     async def run(self) -> None:
         """Run once per weekday at ``run_at`` until cancelled."""
         self._check_dry_run()
@@ -254,7 +354,7 @@ class RebalanceBot:
             logger.info("Nächster Lauf: %s", due.isoformat(timespec="minutes"))
             await self.sleep(max((due - now).total_seconds(), 0.0))
             try:
-                await asyncio.to_thread(self.run_once)
+                await self.run_guarded()
             except asyncio.CancelledError:
                 raise
             except Exception:
