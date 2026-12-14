@@ -174,3 +174,48 @@ def test_the_ucits_template_is_valid():
     assert portfolio.rule.hard_band is not None
     assert portfolio.rule.hard_band >= portfolio.rule.band
     assert portfolio.tax_config.allowance == 1000.0
+    assert portfolio.rule.buys == "most_underweight"
+    assert portfolio.rule.min_order == 25.0
+    # The template assumes no deposit; the amount is personal.
+    assert portfolio.deposit is None
+
+
+def test_deposit_and_buy_options_are_read_from_the_portfolio_file(tmp_path):
+    from datetime import date
+
+    plain = load_portfolio_file(write_portfolio(tmp_path))
+    assert plain.deposit is None
+    assert (plain.rule.buys, plain.rule.min_order) == ("proportional", 1.0)
+
+    portfolio = load_portfolio_file(write_portfolio(
+        tmp_path,
+        rule={"min_order": 25, "buys": "most_underweight"},
+        deposit={"amount": 500, "every": "monthly", "day": 3},
+    ))
+    assert (portfolio.rule.buys, portfolio.rule.min_order) == ("most_underweight", 25.0)
+    assert (portfolio.deposit.amount, portfolio.deposit.every, portfolio.deposit.day) == (
+        500.0, "monthly", 3,
+    )
+    once = load_portfolio_file(write_portfolio(
+        tmp_path, deposit={"amount": 1000, "every": "once", "on": "2026-12-15"}
+    ))
+    assert once.deposit.on == date(2026, 12, 15)
+
+
+@pytest.mark.parametrize(
+    "deposit",
+    [
+        {"amount": 0},
+        {"amount": -50},
+        {"every": "monthly"},
+        {"amount": 500, "every": "weekly"},
+        {"amount": 500, "day": 31},
+        {"amount": 500, "every": "once"},
+        {"amount": 500, "every": "monthly", "on": "2026-12-15"},
+        {"amount": 500, "colour": "red"},
+        500,
+    ],
+)
+def test_invalid_deposits_are_rejected(tmp_path, deposit):
+    with pytest.raises(ValueError):
+        load_portfolio_file(write_portfolio(tmp_path, deposit=deposit))

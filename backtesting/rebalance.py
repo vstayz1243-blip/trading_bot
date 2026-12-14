@@ -26,7 +26,10 @@ The rule:
   ``invest_cash`` the cash already in the account (for example a deposit
   entered in the holdings file) is invested the same way.
 - Buys are scaled down to the cash available after the sales, their fees
-  and their estimated tax, so the plan never borrows.
+  and their estimated tax, so the plan never borrows. With
+  ``buys="most_underweight"`` the money fills the largest shortfall first
+  (down to the level of the next one) instead of every shortfall in
+  proportion. Orders below ``min_order`` are skipped; their cash stays.
 
 Tax-aware mode (opt-in with ``hard_band``):
 
@@ -57,6 +60,7 @@ from backtesting.taxes import TaxAccount, TaxConfig
 
 # Orders below this notional are not worth placing.
 MIN_ORDER_NOTIONAL = 1.0
+BUY_ALLOCATIONS = ("proportional", "most_underweight")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +124,11 @@ class RebalanceRule:
     # Tax-aware mode: cash buys first, then sell only what still deviates
     # more than this. None keeps the plain band rule.
     hard_band: float | None = None
+    # Smallest order worth placing; smaller ones are skipped, the cash stays.
+    min_order: float = MIN_ORDER_NOTIONAL
+    # How cash is split over the underweight assets: "proportional" to the
+    # shortfall, or "most_underweight" first.
+    buys: str = "proportional"
 
     def __post_init__(self) -> None:
         if isinstance(self.band, bool) or not isinstance(self.band, (int, float)) or not 0 <= self.band < 1:
@@ -130,6 +139,14 @@ class RebalanceRule:
             or not self.band <= self.hard_band < 1
         ):
             raise ValueError("hard_band must be in [band, 1) or None.")
+        if (
+            isinstance(self.min_order, bool)
+            or not isinstance(self.min_order, (int, float))
+            or not 0 < self.min_order < float("inf")
+        ):
+            raise ValueError("min_order must be a positive number.")
+        if self.buys not in BUY_ALLOCATIONS:
+            raise ValueError(f"buys must be one of {', '.join(BUY_ALLOCATIONS)}.")
         if isinstance(self.every_days, bool) or not isinstance(self.every_days, int) or self.every_days < 0:
             raise ValueError("every_days must be a non-negative integer.")
         if not isinstance(self.sells, bool):
@@ -267,7 +284,7 @@ def build_rebalance_plan(
     )
     allowance_used = _allowance_used(holdings, tax_config, as_of)
     investing = contribution > 0 or (
-        invest_cash and holdings.cash >= MIN_ORDER_NOTIONAL
+        invest_cash and holdings.cash >= rule.min_order
     )
     if not due and not investing:
         return RebalancePlan(
@@ -297,7 +314,7 @@ def build_rebalance_plan(
                 price = row.price * (1 - slippage)
                 quantity = min(row.deviation * equity / row.price, row.quantity)
                 notional = quantity * price
-                if notional < MIN_ORDER_NOTIONAL:
+                if notional < rule.min_order:
                     continue
                 fee = notional * fee_rate
                 gain = _taxable_gain(holdings, tax_config, row.asset, quantity, notional - fee)
@@ -315,9 +332,9 @@ def build_rebalance_plan(
         else:
             # Cash (and the deposit) buys every underweight asset, whatever the band.
             wanted = {r.asset: -r.deviation * equity for r in rows if r.deviation < 0}
-        amounts = _allocate(wanted, budget, fee_rate)
+        amounts = _allocate(wanted, budget, fee_rate, rule.buys)
         for asset, notional in amounts.items():
-            if notional < MIN_ORDER_NOTIONAL:
+            if notional < rule.min_order:
                 continue
             cash -= notional * (1 + fee_rate)
             orders.append(_buy_order(asset, notional, prices[asset], fee_rate, slippage))
@@ -380,15 +397,34 @@ def build_rebalance_plan(
 
 
 def _allocate(
-    shortfalls: Mapping[str, float], budget: float, fee_rate: float
+    shortfalls: Mapping[str, float],
+    budget: float,
+    fee_rate: float,
+    method: str = "proportional",
 ) -> dict[str, float]:
     """Split ``budget`` (fees included) over ``shortfalls``, at most each one.
 
-    Scaled down in proportion to the shortfall when the money is short.
+    When the money is short, ``proportional`` scales every shortfall down by
+    the same factor; ``most_underweight`` fills the largest shortfall first
+    until it is as small as the next one, then both, and so on (water
+    filling), so the most underweight assets get the money.
     """
+    budget = max(budget, 0.0)
     needed = sum(amount * (1 + fee_rate) for amount in shortfalls.values())
-    scale = min(1.0, max(budget, 0.0) / needed) if needed > 0 else 1.0
-    return {asset: amount * scale for asset, amount in shortfalls.items()}
+    if needed <= budget or needed <= 0:
+        return dict(shortfalls)
+    if method == "proportional":
+        scale = budget / needed
+        return {asset: amount * scale for asset, amount in shortfalls.items()}
+    # Water filling: every asset ends at most ``level`` short of its target.
+    money = budget / (1 + fee_rate)
+    ordered = sorted(shortfalls.values(), reverse=True)
+    level = 0.0
+    for count in range(1, len(ordered) + 1):
+        level = (sum(ordered[:count]) - money) / count
+        if count == len(ordered) or level >= ordered[count]:
+            break
+    return {asset: max(amount - level, 0.0) for asset, amount in shortfalls.items()}
 
 
 def _buy_order(
@@ -449,7 +485,7 @@ def _tax_aware_orders(
 
     def buy(shortfalls: Mapping[str, float]) -> None:
         nonlocal cash
-        for asset, notional in _allocate(shortfalls, cash, fee_rate).items():
+        for asset, notional in _allocate(shortfalls, cash, fee_rate, rule.buys).items():
             if notional <= 0:
                 continue
             cash -= notional * (1 + fee_rate)
@@ -480,7 +516,7 @@ def _tax_aware_orders(
             quantity = min(value / prices[asset], holdings.quantity(asset))
             price = prices[asset] * (1 - slippage)
             notional = quantity * price
-            if notional < MIN_ORDER_NOTIONAL:
+            if notional < rule.min_order:
                 return
             fee = notional * fee_rate
             gain = _taxable_gain(holdings, tax_config, asset, quantity, notional - fee)
@@ -516,7 +552,7 @@ def _tax_aware_orders(
         buy(underweight(targets))
 
     for asset, notional in bought.items():
-        if notional < MIN_ORDER_NOTIONAL:
+        if notional < rule.min_order:
             cash += notional * (1 + fee_rate)
             continue
         orders.append(_buy_order(asset, notional, prices[asset], fee_rate, slippage))

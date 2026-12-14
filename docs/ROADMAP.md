@@ -389,6 +389,18 @@ gleich gewichtet.
   deren Orders nie ausgeführt wurden; er muss von Hand zur
   Steuerbescheinigung passen. Mit Trading-212-Bestand ist jede Position ein
   Los zum Durchschnittspreis, die Steuer also nur grob.
+- [x] Sparplan im Bot: `"deposit"` in der Portfolio-Datei (monatlich ab
+  einem Tag oder einmalig an einem Datum) und `main.py --once --deposit EUR`
+  für eine einmalige Einzahlung. Das Geld geht zuerst an die am stärksten
+  untergewichteten Titel (`"buys": "most_underweight"`), Orders unter
+  `"min_order"` (Vorlage: 25 €) entfallen, das Geld bleibt Cash. Danach
+  gelten wie immer die Portfolio-Limits. Im Dry-Run ist die Einzahlung nur
+  angenommen: Bestand unverändert, das Journal kennzeichnet sie
+  (`"assumed": true`). Ob die Monatsrate schon angenommen wurde, entscheiden
+  die früheren Journale. Einschränkung: Kommt das echte Geld schon am selben
+  Tag als Cash im Bestand an, zählt der Plan es an diesem Tag doppelt. Die
+  Mindestgröße prüft nur der Plan; eine Order, die erst die Limits kürzen,
+  kann darunter fallen.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 

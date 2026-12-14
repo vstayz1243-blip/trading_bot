@@ -87,7 +87,17 @@ def build_parser() -> argparse.ArgumentParser:
             "network, no credentials); exit code 1 if the daily run is overdue."
         ),
     )
-    parser.add_argument("--ticker",default="AAPL_US_EQ", help="Ticker for --mode llm.")
+    parser.add_argument(
+        "--deposit",
+        type=_non_negative_float,
+        default=0.0,
+        metavar="EUR",
+        help=(
+            "One-off deposit for this run (needs --once): planned on top of the "
+            "cash and the portfolio file's deposit; no money is moved."
+        ),
+    )
+    parser.add_argument("--ticker", default="AAPL_US_EQ", help="Ticker for --mode llm.")
     parser.add_argument("--interval", type=int, default=300, help="Seconds for --mode llm.")
     return parser
 
@@ -127,7 +137,10 @@ def check_health(args, now: datetime | None = None, notifier=None) -> int:
 
 
 async def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.deposit and (args.mode != "rebalance" or not args.once):
+        parser.error("--deposit needs --mode rebalance and --once.")
 
     if args.check_health:
         return check_health(args)
@@ -167,6 +180,7 @@ async def main(argv=None):
         retries=args.retries,
         retry_delay=args.retry_delay * 60,
         notify_on_success=args.notify_on_success,
+        deposit=args.deposit,
     )
     if args.once:
         try:

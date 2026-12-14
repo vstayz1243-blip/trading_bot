@@ -29,8 +29,16 @@ rebalancing is due. ``"hard_band": 0.05`` in ``"rule"`` turns on the
 tax-aware mode (``backtesting/rebalance.py``): when due, cash buys first and
 only an asset still more than 5 points off its target causes a sale, from
 the assets with the lowest taxable gain per euro first. Without it the plain
-band rule applies. Relative paths are resolved against the current working
-directory.
+band rule applies. ``"min_order": 25`` skips smaller orders (their cash
+stays) and ``"buys": "most_underweight"`` sends cash to the most underweight
+assets first instead of in proportion to every shortfall.
+
+``"deposit": {"amount": 500, "every": "monthly", "day": 1}`` is a savings
+plan the daily bot assumes once a month, on its first run on or after
+``day``; ``{"amount": 1000, "every": "once", "on": "2026-12-15"}`` a single
+deposit on the first run on or after that date. In the dry run the deposit
+is only planned: no money moves and the holdings are not changed. Relative
+paths are resolved against the current working directory.
 
 ``"holdings_source": "trading212"`` reads the positions and cash from
 Trading 212 instead (read-only, see ``bot/t212_holdings.py``); every asset
@@ -46,16 +54,42 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 from backtesting.models import BacktestConfig
-from backtesting.rebalance import RebalanceRule
+from backtesting.rebalance import BUY_ALLOCATIONS, MIN_ORDER_NOTIONAL, RebalanceRule
 from backtesting.taxes import GERMAN_ALLOWANCE, GERMAN_TAX_RATE, TaxConfig
 
 DEFAULT_DATA_DIR = Path("data/backtests/portfolio")
 DEFAULT_REPORT_DIR = Path("reports/rebalance")
 DEFAULT_HISTORY = "2y"
+DEPOSIT_SCHEDULES = ("monthly", "once")
+
+
+@dataclass(frozen=True, slots=True)
+class Deposit:
+    """A savings plan deposit the bot assumes; it never moves money."""
+
+    amount: float
+    every: str = "monthly"
+    day: int = 1  # monthly: first run on or after this day of the month
+    on: date | None = None  # once: first run on or after this date
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.amount, bool)
+            or not isinstance(self.amount, (int, float))
+            or not 0 < self.amount < float("inf")
+        ):
+            raise ValueError("deposit.amount must be a positive number.")
+        if self.every not in DEPOSIT_SCHEDULES:
+            raise ValueError(f"deposit.every must be one of {', '.join(DEPOSIT_SCHEDULES)}.")
+        if isinstance(self.day, bool) or not isinstance(self.day, int) or not 1 <= self.day <= 28:
+            raise ValueError("deposit.day must be a day of the month from 1 to 28.")
+        if (self.every == "once") != (self.on is not None):
+            raise ValueError("deposit.on is required for, and only for, every 'once'.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +114,7 @@ class PortfolioFile:
     holdings_file: Path
     report_dir: Path
     holdings_source: str = "file"
+    deposit: Deposit | None = None
 
     @property
     def tickers(self) -> tuple[str, ...]:
@@ -180,9 +215,13 @@ def _parse(data: dict[str, Any]) -> PortfolioFile:
         every_days=rule_data.get("every_days", 365),
         sells=rule_data.get("sells", True),
         hard_band=None if hard_band is None else _number(hard_band, "rule.hard_band"),
+        min_order=_number(rule_data.get("min_order", MIN_ORDER_NOTIONAL), "rule.min_order"),
+        buys=rule_data.get("buys", "proportional"),
     )
 
-    unknown_rule = set(rule_data) - {"band", "every_days", "sells", "invest_cash", "hard_band"}
+    unknown_rule = set(rule_data) - {
+        "band", "every_days", "sells", "invest_cash", "hard_band", "min_order", "buys",
+    }
     if unknown_rule:
         raise ValueError(f"unknown rule options: {sorted(unknown_rule)}.")
     invest_cash = rule_data.get("invest_cash", False)
@@ -211,6 +250,8 @@ def _parse(data: dict[str, Any]) -> PortfolioFile:
     if not isinstance(history, str) or not history.strip():
         raise ValueError("history must be a period such as '2y'.")
 
+    deposit = _parse_deposit(data.get("deposit"))
+
     name = data.get("name", "portfolio")
     if not isinstance(name, str):
         raise ValueError("name must be a string.")
@@ -227,4 +268,26 @@ def _parse(data: dict[str, Any]) -> PortfolioFile:
         holdings_file=Path(data.get("holdings_file", "holdings.json")),
         report_dir=Path(data.get("report_dir", DEFAULT_REPORT_DIR)),
         holdings_source=holdings_source,
+        deposit=deposit,
+    )
+
+
+def _parse_deposit(data: Any) -> Deposit | None:
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("deposit must be an object or left out.")
+    unknown = set(data) - {"amount", "every", "day", "on"}
+    if unknown:
+        raise ValueError(f"unknown deposit options: {sorted(unknown)}.")
+    on = data.get("on")
+    if on is not None:
+        if not isinstance(on, str):
+            raise ValueError("deposit.on must be a date such as '2026-12-15'.")
+        on = date.fromisoformat(on)
+    return Deposit(
+        amount=_number(data.get("amount"), "deposit.amount"),
+        every=data.get("every", "monthly"),
+        day=data.get("day", 1),
+        on=on,
     )

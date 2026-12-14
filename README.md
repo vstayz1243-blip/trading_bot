@@ -600,7 +600,27 @@ Savings plan: `--contribution 500` adds a deposit to the cash; it buys the
 underweight assets in proportion to their shortfall even when the yearly
 rebalancing is not due. With `"invest_cash": true` in the rule (or
 `--invest-cash`) the cash already in the holdings file is invested the same
-way on every run. Both options exist for `rebalance` and `refresh`.
+way on every run. Both options exist for `rebalance` and `refresh`
+(`--deposit` is an alias of `--contribution`).
+
+Deposits in the daily bot: a `"deposit"` object in the portfolio file is a
+savings plan the bot assumes, `{"amount": 500, "every": "monthly", "day": 1}`
+on its first run on or after that day of each month, or
+`{"amount": 1000, "every": "once", "on": "2026-12-15"}` once.
+`main.py --once --deposit 250` adds a one-off deposit to that run (only with
+`--once`). The deposit is added to the plan's cash and buys the underweight
+assets even when the rebalancing is not due. With `"buys": "most_underweight"`
+in the rule the money fills the largest shortfall first (until it matches the
+next one, then both), instead of every shortfall in proportion; with
+`"min_order": 25` smaller orders are skipped and their cash stays. The UCITS
+template sets both but no deposit, because the amount is personal. Orders then
+pass the portfolio risk limits as usual. In the dry run nothing moves: the
+holdings stay read-only, and the journal's `"deposit"` block (`amount`,
+`scheduled`, `one_off`, `"assumed": true` and a note) marks the money as
+assumed. Earlier journals in `report_dir` decide whether this month's deposit
+was already assumed. If the real deposit already shows up as cash in the
+holdings on that day (Trading 212 source with `invest_cash`), it is counted
+twice in that day's plan; pick a `day` before the money arrives.
 
 Tax-aware rebalancing (opt-in): `"hard_band": 0.05` in the rule of the
 portfolio file (the UCITS template sets it) changes what happens when the

@@ -396,3 +396,75 @@ def test_tax_aware_mode_needs_a_hard_band_not_below_the_band():
     with pytest.raises(TypeError):
         Holdings(cash=0.0, tax_year="2026")
     assert RebalanceRule(band=0.03, hard_band=0.03).hard_band == 0.03
+
+
+# --- Deposits: most underweight first, minimum order size ----------------------
+
+THREE = {name: bars(100.0) for name in "ABC"}
+THREE_WEIGHTS = {"A": 0.4, "B": 0.3, "C": 0.3}
+
+
+def three_holdings():
+    # A 5000 (+10 pts), B 2000 (-10 pts), C 2500 (-5 pts); not due.
+    return Holdings(
+        cash=0.0,
+        lots={"A": [Lot(50.0, 100.0)], "B": [Lot(20.0, 100.0)], "C": [Lot(25.0, 100.0)]},
+        last_rebalance=date(2026, 10, 1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("quantities", "deposit", "expected"),
+    [
+        # 5000/2000/2500 + 500 = 10000: B lacks 1000, C 500. The 500 only
+        # bring B down to C's shortfall, so all of it goes to B.
+        ((50.0, 20.0, 25.0), 500.0, {"B": 500.0}),
+        # 5000/2000/2200 + 800 = 10000: B lacks 1000, C 800. 200 bring B to
+        # 800 short, the other 600 are shared: both end 500 short.
+        ((50.0, 20.0, 22.0), 800.0, {"B": 500.0, "C": 300.0}),
+        # 4000/2000/2500 + 2000 = 10500: the deposit covers every shortfall.
+        ((40.0, 20.0, 25.0), 2000.0, {"A": 200.0, "B": 1150.0, "C": 650.0}),
+    ],
+)
+def test_a_deposit_goes_to_the_most_underweight_assets_first(quantities, deposit, expected):
+    held = Holdings(
+        cash=0.0,
+        lots={asset: [Lot(q, 100.0)] for asset, q in zip("ABC", quantities)},
+        last_rebalance=date(2026, 10, 1),
+    )
+    rule = RebalanceRule(buys="most_underweight", min_order=25.0)
+
+    plan = build_rebalance_plan(
+        THREE, held, THREE_WEIGHTS, rule, backtest_config=NO_COSTS, now=NOW, contribution=deposit
+    )
+
+    assert not plan.due and plan.contribution == deposit
+    bought = {o.asset: o.notional for o in plan.orders if o.side == "BUY"}
+    assert len(bought) == len(plan.orders)
+    assert bought == {asset: pytest.approx(amount) for asset, amount in expected.items()}
+    assert plan.cash_after == pytest.approx(deposit - sum(expected.values()))
+
+
+def test_proportional_split_and_minimum_order_size():
+    held = three_holdings()
+    # Equity 9500 + 60 = 9560: B lacks 868, C 368 (in proportion 2.36 : 1).
+    proportional = build_rebalance_plan(
+        THREE, held, THREE_WEIGHTS, RebalanceRule(min_order=25.0),
+        backtest_config=NO_COSTS, now=NOW, contribution=60.0,
+    )
+    # B gets 60 * 868 / 1236 = 42.14, C 17.86 < 25: skipped, its cash stays.
+    (buy,) = proportional.orders
+    assert (buy.asset, buy.notional) == ("B", pytest.approx(60.0 * 868.0 / 1236.0))
+    assert proportional.cash_after == pytest.approx(60.0 * 368.0 / 1236.0)
+
+    # A deposit below the minimum buys nothing at all.
+    tiny = build_rebalance_plan(
+        THREE, held, THREE_WEIGHTS, RebalanceRule(min_order=25.0, buys="most_underweight"),
+        backtest_config=NO_COSTS, now=NOW, contribution=20.0,
+    )
+    assert tiny.orders == () and tiny.cash_after == pytest.approx(20.0)
+
+    with pytest.raises(ValueError):
+        RebalanceRule(min_order=0.0)
+    with pytest.raises(ValueError):
+        RebalanceRule(buys="random")

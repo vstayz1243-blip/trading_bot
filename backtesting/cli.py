@@ -1392,11 +1392,14 @@ def run_rebalance_cli(args: argparse.Namespace):
 def _add_contribution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--contribution",
+        "--deposit",
+        dest="contribution",
         type=float,
         default=0.0,
         help=(
-            "A deposit (savings plan) added to the cash; it buys the "
-            "underweight assets even when the rebalancing is not due."
+            "A one-off deposit (savings plan) added to the cash; it buys the "
+            "underweight assets even when the rebalancing is not due. Only "
+            "planned: no money is moved."
         ),
     )
     parser.add_argument(

@@ -540,6 +540,8 @@ def save_rebalance_report(
             "every_days": plan.rule.every_days,
             "sells": plan.rule.sells,
             "hard_band": plan.rule.hard_band,
+            "min_order": plan.rule.min_order,
+            "buys": plan.rule.buys,
         },
         "backtest_config": _backtest_config_to_dict(backtest_config),
         "tax_config": None

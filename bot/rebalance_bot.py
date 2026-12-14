@@ -27,6 +27,11 @@ Safety:
   (``backtesting/run_health.py``); missed weekdays are logged as a warning
   and, if the previous expected runs did not succeed, notified once. The
   check never blocks or fails the run.
+- Deposits (savings plan) are only assumed: a ``"deposit"`` in the
+  portfolio file is planned once per month (or once), a one-off
+  ``deposit`` passed to the bot on its run. They add to the plan's cash and
+  buy the underweight assets; no money moves and the holdings stay
+  read-only. The journal marks the deposit as assumed.
 - Holdings come from the hand-kept JSON file, or with an injected
   ``holdings_loader`` from Trading 212 through a read-only wrapper
   (``bot/t212_holdings.py``); this module itself reads no credentials.
@@ -40,12 +45,12 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 from backtesting.cli import run_refresh
-from backtesting.portfolio_file import load_portfolio_file
+from backtesting.portfolio_file import PortfolioFile, load_portfolio_file
 from backtesting.rebalance import RebalancePlan
 from backtesting.run_health import check_run_health
 from config.risk_limits import (
@@ -69,6 +74,11 @@ from config.settings import SETTINGS
 logger = logging.getLogger(__name__)
 
 DEFAULT_RUN_AT = time(22, 30)
+JOURNAL_PREFIX = "dry-run-"
+DEPOSIT_NOTE = (
+    "Einzahlung nur angenommen: Im Dry-Run wird kein Geld bewegt und der "
+    "Bestand nicht verändert."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +262,47 @@ def apply_risk_limits(
     return tuple(results[index] for index in range(len(plan.orders)))
 
 
+def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
+    """The portfolio's deposit to assume on ``today``, or 0.
+
+    A monthly deposit is assumed on the first run on or after its day of
+    the month, a single one on the first run on or after its date. Earlier
+    dry-run journals in ``report_dir`` tell whether a run already assumed
+    it; a run again on the same day assumes it again (and overwrites that
+    day's journal).
+    """
+    deposit = portfolio.deposit
+    if deposit is None:
+        return 0.0
+    if deposit.every == "monthly":
+        if today.day < deposit.day:
+            return 0.0
+        start = today.replace(day=deposit.day)
+        on = None
+    else:
+        if today < deposit.on:
+            return 0.0
+        start = deposit.on
+        on = deposit.on.isoformat()
+    for path in sorted(portfolio.report_dir.glob(f"{JOURNAL_PREFIX}*.json")):
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+            ran = datetime.fromisoformat(journal["generated_at"]).date()
+            earlier = journal.get("deposit") or {}
+            scheduled = float(earlier.get("scheduled") or 0.0)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            logger.warning("Dry-Run-Journal %s nicht lesbar; für die Einzahlung ignoriert.", path)
+            continue
+        if (
+            start <= ran < today
+            and scheduled > 0
+            and earlier.get("every") == deposit.every
+            and earlier.get("on") == on
+        ):
+            return 0.0
+    return float(deposit.amount)
+
+
 def next_run(now: datetime, run_at: time = DEFAULT_RUN_AT) -> datetime:
     """The next weekday at ``run_at`` strictly after ``now``."""
     candidate = datetime.combine(now.date(), run_at, tzinfo=now.tzinfo)
@@ -278,6 +329,7 @@ class RebalanceBot:
         retry_delay: float = DEFAULT_RETRY_DELAY_MINUTES * 60,
         notifier: Notifier | None = None,
         notify_on_success: bool = False,
+        deposit: float = 0.0,
     ) -> None:
         if not isinstance(run_at, time):
             raise TypeError("run_at must be a datetime.time.")
@@ -292,6 +344,16 @@ class RebalanceBot:
             or retry_delay < 0
         ):
             raise ValueError("retry_delay must be a non-negative number of seconds.")
+        if (
+            isinstance(deposit, bool)
+            or not isinstance(deposit, (int, float))
+            or not math.isfinite(deposit)
+            or deposit < 0
+        ):
+            raise ValueError("deposit must be a non-negative number of EUR.")
+        # One-off deposit assumed on every run of this bot (main.py allows
+        # it only with --once).
+        self.deposit = float(deposit)
         self.portfolio_path = Path(portfolio_path)
         self.run_at = run_at
         self.refresh = refresh
@@ -315,10 +377,16 @@ class RebalanceBot:
         """Refresh data, plan, check limits and write the dry-run journal."""
         self._check_dry_run()
         portfolio = load_portfolio_file(self.portfolio_path)
+        scheduled = scheduled_deposit(portfolio, self.clock().date())
+        contribution = scheduled + self.deposit
+        options: dict[str, Any] = {}
         if self.holdings_loader is not None:
-            plan_path, plan = self.refresh(portfolio, holdings_loader=self.holdings_loader)
-        else:
-            plan_path, plan = self.refresh(portfolio)
+            options["holdings_loader"] = self.holdings_loader
+        if contribution > 0:
+            # Only planned: the deposit is added to the plan's cash, nothing moves.
+            options["contribution"] = contribution
+            logger.info("Einzahlung angenommen (nur geplant): %.2f EUR", contribution)
+        plan_path, plan = self.refresh(portfolio, **options)
         checked = apply_risk_limits(plan, self.limits)
         self._check_dry_run()
 
@@ -346,6 +414,21 @@ class RebalanceBot:
             "stale": plan.stale,
             "due": plan.due,
             "reason": plan.reason,
+            "deposit": {
+                "amount": plan.contribution,
+                "scheduled": scheduled,
+                "one_off": self.deposit,
+                "every": portfolio.deposit.every if scheduled else None,
+                "on": (
+                    portfolio.deposit.on.isoformat()
+                    if scheduled and portfolio.deposit.on
+                    else None
+                ),
+                "assumed": plan.contribution > 0,
+                "note": DEPOSIT_NOTE if plan.contribution > 0 else None,
+            },
+            "cash": plan.cash,
+            "cash_after": plan.cash_after,
             "estimated_tax": plan.estimated_tax,
             # Tax of the orders as checked against the limits (estimate).
             "estimated_tax_checked": sum(order.estimated_tax for order in checked),
@@ -375,7 +458,7 @@ class RebalanceBot:
                 for order in checked
             ],
         }
-        path = portfolio.report_dir / f"dry-run-{plan.as_of.date().isoformat()}.json"
+        path = portfolio.report_dir / f"{JOURNAL_PREFIX}{plan.as_of.date().isoformat()}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(journal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         logger.info("Dry-Run-Journal: %s", path)

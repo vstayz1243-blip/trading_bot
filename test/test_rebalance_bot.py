@@ -459,3 +459,170 @@ def test_the_journal_records_the_estimated_tax_per_order(tmp_path):
         "allowance_used": 900.0,
         "allowance_left": 0.0,
     }
+
+
+# --- Deposits (only assumed) ----------------------------------------------------
+
+
+def deposit_portfolio(tmp_path, deposit):
+    path = write_portfolio(tmp_path)
+    data = json.loads(path.read_text())
+    data["deposit"] = deposit
+    data["rule"] = {"buys": "most_underweight", "min_order": 25, "every_days": 365}
+    path.write_text(json.dumps(data))
+    return path
+
+
+def write_journal(tmp_path, generated_at, scheduled, every="monthly", on=None):
+    reports = tmp_path / "reports"
+    reports.mkdir(exist_ok=True)
+    name = f"dry-run-{generated_at[:10]}.json"
+    (reports / name).write_text(json.dumps({
+        "generated_at": generated_at,
+        "deposit": {"scheduled": scheduled, "every": every, "on": on},
+    }))
+
+
+def test_a_monthly_deposit_is_assumed_once_per_month(tmp_path):
+    from datetime import date
+
+    from backtesting.portfolio_file import load_portfolio_file
+    from bot.rebalance_bot import scheduled_deposit
+
+    portfolio = load_portfolio_file(
+        deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 3})
+    )
+
+    assert scheduled_deposit(portfolio, date(2026, 12, 2)) == 0.0  # before the day
+    assert scheduled_deposit(portfolio, date(2026, 12, 3)) == 500.0
+    # A run on the 3rd assumed it: not again on the 4th, but again on a rerun
+    # of the 3rd (it overwrites that journal) and again in January.
+    write_journal(tmp_path, "2026-12-03T22:30:00+00:00", 500.0)
+    assert scheduled_deposit(portfolio, date(2026, 12, 4)) == 0.0
+    assert scheduled_deposit(portfolio, date(2026, 12, 3)) == 500.0
+    assert scheduled_deposit(portfolio, date(2027, 1, 4)) == 500.0
+    # A journal from November does not count for December.
+    other = tmp_path / "other"
+    other.mkdir()
+    portfolio = load_portfolio_file(
+        deposit_portfolio(other, {"amount": 500, "every": "monthly", "day": 3})
+    )
+    write_journal(other, "2026-11-30T22:30:00+00:00", 500.0)
+    (other / "reports" / "dry-run-broken.json").write_text("{not json")
+    assert scheduled_deposit(portfolio, date(2026, 12, 7)) == 500.0
+
+
+def test_a_single_deposit_is_assumed_once(tmp_path):
+    from datetime import date
+
+    from backtesting.portfolio_file import load_portfolio_file
+    from bot.rebalance_bot import scheduled_deposit
+
+    portfolio = load_portfolio_file(
+        deposit_portfolio(tmp_path, {"amount": 1000, "every": "once", "on": "2026-12-15"})
+    )
+
+    assert scheduled_deposit(portfolio, date(2026, 12, 14)) == 0.0
+    assert scheduled_deposit(portfolio, date(2026, 12, 16)) == 1000.0
+    write_journal(tmp_path, "2026-12-16T22:30:00+00:00", 1000.0, every="once", on="2026-12-15")
+    assert scheduled_deposit(portfolio, date(2026, 12, 17)) == 0.0
+    assert scheduled_deposit(portfolio, date(2027, 3, 1)) == 0.0
+
+
+def test_run_once_plans_the_deposit_within_the_limits_and_marks_it_assumed(tmp_path):
+    from datetime import date
+
+    from backtesting.models import BacktestConfig, OHLCVBar
+    from backtesting.rebalance import Holdings, Lot, build_rebalance_plan
+    from config.risk_limits import PORTFOLIO_RISK_LIMITS
+
+    close = datetime(2026, 12, 14)
+    bars = tuple(
+        OHLCVBar(close - timedelta(days=4 - i), 100.0, 100.0, 100.0, 100.0, 1.0)
+        for i in range(5)
+    )
+    # A 5500, B 4000, not due: the deposit has to go to B.
+    held = Holdings(
+        cash=0.0,
+        lots={"A": [Lot(55.0, 100.0)], "B": [Lot(40.0, 100.0)]},
+        last_rebalance=date(2026, 10, 1),
+    )
+    calls = []
+
+    def refresh(portfolio, contribution=0.0):
+        calls.append(contribution)
+        plan = build_rebalance_plan(
+            {"A": bars, "B": bars}, held, portfolio.weights, portfolio.rule,
+            BacktestConfig(fee_rate=0.0, slippage_rate=0.0),
+            now=datetime(2026, 12, 14, 23, tzinfo=timezone.utc),
+            contribution=contribution,
+        )
+        return tmp_path / "plan.json", plan
+
+    bot = RebalanceBot(
+        deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 1}),
+        refresh=refresh,
+        limits=PORTFOLIO_RISK_LIMITS,
+        clock=lambda: datetime(2026, 12, 14, 22, 30, tzinfo=timezone.utc),
+        deposit=20.0,
+    )
+
+    journal = json.loads(bot.run_once().read_text())
+
+    # 500 scheduled + 20 one-off; equity 10020, B lacks 1010: all 520 to B.
+    assert calls == [520.0]
+    assert journal["deposit"] == {
+        "amount": 520.0,
+        "scheduled": 500.0,
+        "one_off": 20.0,
+        "every": "monthly",
+        "on": None,
+        "assumed": True,
+        "note": journal["deposit"]["note"],
+    }
+    assert "kein Geld bewegt" in journal["deposit"]["note"]
+    assert journal["orders_submitted"] is False and journal["dry_run"] is True
+    (row,) = journal["orders"]
+    assert (row["side"], row["asset"], row["status"]) == ("BUY", "B", "OK")
+    assert row["notional"] == pytest.approx(520.0)
+    assert row["notional"] <= journal["risk_limits"]["order_cap"]
+    assert journal["cash_after"] == pytest.approx(0.0)
+
+    # The next day the monthly deposit is not assumed again.
+    later = RebalanceBot(
+        deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 1}),
+        refresh=lambda portfolio: (tmp_path / "plan.json", plan_with([], {"A": 0.0})),
+        clock=lambda: datetime(2026, 12, 15, 22, 30, tzinfo=timezone.utc),
+    )
+    journal = json.loads(later.run_once().read_text())
+    assert journal["deposit"]["assumed"] is False and journal["deposit"]["scheduled"] == 0.0
+
+
+def test_a_negative_one_off_deposit_is_rejected(tmp_path):
+    for bad in (-1.0, float("nan"), True):
+        with pytest.raises(ValueError):
+            RebalanceBot(write_portfolio(tmp_path), deposit=bad)
+
+
+def test_main_passes_a_one_off_deposit_only_with_once(monkeypatch, tmp_path):
+    import bot.rebalance_bot as rebalance_bot
+    import main
+
+    created = {}
+
+    class FakeBot:
+        def __init__(self, portfolio_path, **kwargs):
+            created.update(kwargs)
+
+        async def run_guarded(self):
+            return tmp_path / "journal.json"
+
+    monkeypatch.setattr(rebalance_bot, "RebalanceBot", FakeBot)
+    path = write_portfolio(tmp_path)
+
+    assert asyncio.run(main.main(["--portfolio", str(path), "--once", "--deposit", "250"])) == 0
+    assert created["deposit"] == 250.0
+    with pytest.raises(SystemExit):
+        asyncio.run(main.main(["--portfolio", str(path), "--deposit", "250"]))
+    with pytest.raises(SystemExit):
+        main.build_parser().parse_args(["--deposit", "-5"])
