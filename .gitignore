@@ -45,3 +45,9 @@ data/backtests/
 holdings.json
 *.holdings.json
 portfolio.json
+
+# Go-live safeguards (local only, see docs/GO_LIVE_CHECKLIST.md)
+live_confirmation.json
+live_confirmation.json.tmp
+/STOP_TRADING
+data/daily_notional/

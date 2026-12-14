@@ -8,6 +8,12 @@ from typing import Any
 import requests
 from requests.auth import HTTPBasicAuth
 
+from execution.order_guards import (
+    OrderGuard,
+    account_mode_for,
+    classify_broker_write,
+    guard_order_submission,
+)
 from client.exceptions import (
     Trading212AuthenticationError,
     Trading212APIError,
@@ -34,6 +40,7 @@ class Trading212Client:
         base_url: str = DEMO_BASE_URL,
         max_retries: int = 3,
         demo_orders_enabled: bool = False,
+        order_guard: Any = None,
     ) -> None:
         normalized_url = base_url.rstrip("/")
 
@@ -59,6 +66,10 @@ class Trading212Client:
         self.credentials_path = Path(credentials_path)
         self.max_retries = max_retries
         self.demo_orders_enabled = demo_orders_enabled
+        # Zusätzliche Go-Live-Sperren für jeden schreibenden Request.
+        self.order_guard = (
+            order_guard if order_guard is not None else OrderGuard.from_settings()
+        )
 
         self.session = requests.Session()
         self._load_credentials()
@@ -112,10 +123,35 @@ class Trading212Client:
     # HTTP Request
     # ---------------------------------------------------------
 
+    def _guard_write(
+        self,
+        method: str,
+        endpoint: str,
+        payload: Any,
+        notional: float | None,
+    ) -> None:
+        """Zusätzliche Sperren unmittelbar vor jedem schreibenden Request.
+
+        Kill-Switch, Go-Live-Bestätigung und Tageslimit. Das Ordervolumen
+        wird hier vor dem Senden reserviert; ein fehlender Guard blockiert.
+        """
+        quantity = payload.get("quantity") if isinstance(payload, dict) else None
+        ticker = payload.get("ticker") if isinstance(payload, dict) else None
+        guard_order_submission(
+            getattr(self, "order_guard", None),
+            kind=classify_broker_write(method, endpoint, payload),
+            ticker=ticker,
+            quantity=quantity,
+            notional=notional,
+            account_mode=account_mode_for(getattr(self, "base_url", None)),
+            reserve=True,
+        )
+
     def _request(
         self,
         method: str,
         endpoint: str,
+        notional: float | None = None,
         **kwargs: Any,
     ) -> Any:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
@@ -123,6 +159,11 @@ class Trading212Client:
 
         # Nur GET darf automatisch wiederholt werden.
         retryable = method == "GET"
+
+        if not retryable:
+            # Jeder schreibende Request (Order, Stop, Storno) passiert die
+            # zusätzlichen Sperren, bevor eine Verbindung aufgebaut wird.
+            self._guard_write(method, endpoint, kwargs.get("json"), notional)
         attempts = self.max_retries + 1 if retryable else 1
 
         for attempt in range(attempts):
@@ -225,8 +266,13 @@ class Trading212Client:
     def get(self, endpoint: str, **kwargs: Any) -> Any:
         return self._request("GET", endpoint, **kwargs)
 
-    def post(self, endpoint: str, **kwargs: Any) -> Any:
-        return self._request("POST", endpoint, **kwargs)
+    def post(
+        self,
+        endpoint: str,
+        notional: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self._request("POST", endpoint, notional=notional, **kwargs)
 
     def delete(self, endpoint: str, **kwargs: Any) -> Any:
         return self._request("DELETE", endpoint, **kwargs)
@@ -350,6 +396,7 @@ class Trading212Client:
         ticker: str,
         quantity: float,
         extended_hours: bool = False,
+        reference_price: float | None = None,
     ) -> dict[str, Any]:
         self._require_demo_order_permission()
         self._validate_ticker(ticker)
@@ -364,7 +411,22 @@ class Trading212Client:
             "extendedHours": extended_hours,
         }
 
-        result = self.post("/equity/orders/market", json=payload)
+        # Ohne gültigen Referenzkurs ist das Ordervolumen unbekannt; der
+        # Order-Guard blockiert die Order dann (Tageslimit, fail closed).
+        notional = None
+        if (
+            not isinstance(reference_price, bool)
+            and isinstance(reference_price, (int, float))
+            and isfinite(reference_price)
+            and reference_price > 0
+        ):
+            notional = abs(quantity) * float(reference_price)
+
+        result = self.post(
+            "/equity/orders/market",
+            json=payload,
+            notional=notional,
+        )
 
         if not isinstance(result, dict):
             raise Trading212APIError(
