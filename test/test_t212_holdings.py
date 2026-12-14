@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import date
 from types import SimpleNamespace
 
@@ -118,6 +119,35 @@ def test_loader_uses_the_holdings_file_for_tax_state_and_closes_the_client(tmp_p
     assert clients == ["creds.json"]
     assert factory.client.closed
     assert holdings.loss_pot == 50.0 and holdings.quantity("IUSA.DE") == 10.0
+
+
+def test_loader_logs_positions_outside_the_portfolio_at_info_level(tmp_path, caplog):
+    portfolio = load_portfolio_file(write_portfolio(tmp_path))
+
+    with caplog.at_level(logging.DEBUG, logger="bot.t212_holdings"):
+        holdings = trading212_holdings_loader(
+            portfolio, "creds.json", client_factory=lambda path: FakeClient()
+        )()
+
+    records = [r for r in caplog.records if r.name == "bot.t212_holdings"]
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (logging.INFO, "Positionen außerhalb des Portfolios (nicht berücksichtigt): AAPL_US_EQ")
+    ]
+    assert holdings.quantity("IUSA.DE") == 10.0
+    assert "AAPL_US_EQ" not in holdings.lots
+
+
+def test_loader_logs_nothing_when_every_position_is_mapped(tmp_path, caplog):
+    portfolio = load_portfolio_file(write_portfolio(tmp_path))
+    client = FakeClient(positions=[
+        {"instrument": {"ticker": "IUSAd_EQ", "currencyCode": "EUR"},
+         "quantity": 10, "averagePricePaid": 50.0},
+    ])
+
+    with caplog.at_level(logging.DEBUG, logger="bot.t212_holdings"):
+        trading212_holdings_loader(portfolio, "creds.json", client_factory=lambda path: client)()
+
+    assert not [r for r in caplog.records if r.name == "bot.t212_holdings"]
 
 
 def test_portfolio_file_requires_a_trading212_ticker_for_every_asset(tmp_path):

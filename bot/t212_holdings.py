@@ -197,8 +197,11 @@ def trading212_holdings_loader(
         if unmapped:
             import logging
 
-            logging.getLogger(__name__).warning(
-                "Positionen außerhalb des Portfolios ignoriert: %s", ", ".join(unmapped)
+            # Expected, e.g. old single-stock positions in the demo account:
+            # they are ignored for planning, so this is informational only.
+            logging.getLogger(__name__).info(
+                "Positionen außerhalb des Portfolios (nicht berücksichtigt): %s",
+                ", ".join(unmapped),
             )
         return holdings
 
