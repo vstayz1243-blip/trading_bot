@@ -5,14 +5,15 @@ the yearly band rebalancing of a portfolio file and only records it in a
 dry-run journal. ``--mode llm`` starts the previous LLM-agent bot for a
 single ticker; it is experimental, because the backtests support neither its
 intraday single-stock trading nor its 5 % stop (docs/LIVE_BOT_REVIEW.md).
-Both modes are locked to DRY_RUN; no order is sent.
+Both modes are locked to DRY_RUN; no order is sent. ``--check-health`` only
+reads the run-status files and reports missed runs; it runs no bot.
 """
 
 import argparse
 import asyncio
 import logging
 import sys
-from datetime import time
+from datetime import datetime, time, timedelta
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +79,58 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also show a macOS notification when a rebalance run succeeds.",
     )
-    parser.add_argument("--ticker", default="AAPL_US_EQ", help="Ticker for --mode llm.")
+    parser.add_argument(
+        "--check-health",
+        action="store_true",
+        help=(
+            "Only check the run-status files for missed runs (read-only, no "
+            "network, no credentials); exit code 1 if the daily run is overdue."
+        ),
+    )
+    parser.add_argument("--ticker",default="AAPL_US_EQ", help="Ticker for --mode llm.")
     parser.add_argument("--interval", type=int, default=300, help="Seconds for --mode llm.")
     return parser
 
 
+def check_health(args, now: datetime | None = None, notifier=None) -> int:
+    """Check for missed rebalancing runs without running the bot.
+
+    Reads only the portfolio file and the run-status files of its report
+    directory. Today counts once ``--run-at`` plus the retry window
+    (``--retries`` x ``--retry-delay``) and 15 minutes have passed.
+    """
+    from backtesting.portfolio_file import load_portfolio_file
+    from backtesting.run_health import check_run_health
+    from bot.run_guard import NOTIFICATION_TITLE, MacNotifier, safe_notify
+
+    report_dir = load_portfolio_file(args.portfolio).report_dir
+    grace = timedelta(minutes=args.retries * args.retry_delay + 15)
+    health = check_run_health(
+        report_dir, now or datetime.now(), run_at=args.run_at, grace=grace
+    )
+    print(f"Lauf-Prüfung für {report_dir}:")
+    print(health.message())
+    if not health.overdue:
+        return 0
+    last = health.last_success.isoformat() if health.last_success else "keiner"
+    logger.warning(
+        "Rebalancing-Lauf überfällig: letzter erfolgreicher Lauf %s, verpasst: %s",
+        last,
+        ", ".join(day.isoformat() for day in health.missed_since_success) or "-",
+    )
+    safe_notify(
+        MacNotifier() if notifier is None else notifier,
+        NOTIFICATION_TITLE,
+        f"Dry-Run-Lauf überfällig. Letzter erfolgreicher Lauf: {last}.",
+    )
+    return 1
+
+
 async def main(argv=None):
     args = build_parser().parse_args(argv)
+
+    if args.check_health:
+        return check_health(args)
 
     if args.mode == "llm":
         from bot.trading_bot import TradingBot

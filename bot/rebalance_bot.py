@@ -23,6 +23,10 @@ Safety:
   (``bot/run_guard.py``); other errors, above all the dry-run check, fail at
   once. The outcome goes to ``<report_dir>/run-status-<date>.json``; a final
   failure also shows a local macOS notification.
+- Before each guarded run the earlier run-status files are checked
+  (``backtesting/run_health.py``); missed weekdays are logged as a warning
+  and, if the previous expected runs did not succeed, notified once. The
+  check never blocks or fails the run.
 - Holdings come from the hand-kept JSON file, or with an injected
   ``holdings_loader`` from Trading 212 through a read-only wrapper
   (``bot/t212_holdings.py``); this module itself reads no credentials.
@@ -43,6 +47,7 @@ from typing import Any
 from backtesting.cli import run_refresh
 from backtesting.portfolio_file import load_portfolio_file
 from backtesting.rebalance import RebalancePlan
+from backtesting.run_health import check_run_health
 from config.risk_limits import (
     PORTFOLIO_RISK_LIMITS,
     PortfolioRiskLimits,
@@ -367,6 +372,7 @@ class RebalanceBot:
         is sent.
         """
         day = self.clock()
+        self._warn_missed_runs(day)
         attempts: list[dict[str, Any]] = []
         for number in range(1, self.retries + 2):
             started = self.clock()
@@ -392,6 +398,30 @@ class RebalanceBot:
             self._finish(day, attempts, path, None)
             return path
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _warn_missed_runs(self, now: datetime) -> None:
+        """Warn about earlier missed runs; never raises, never blocks."""
+        try:
+            report_dir = load_portfolio_file(self.portfolio_path).report_dir
+            health = check_run_health(report_dir, now, run_at=self.run_at, exclude_today=True)
+            if health.missed:
+                logger.warning(
+                    "Verpasste Rebalancing-Läufe (Werktage ohne erfolgreichen Lauf): %s",
+                    ", ".join(day.isoformat() for day in health.missed),
+                )
+            # Notify once per run, and only for a gap right before it (the
+            # previous expected runs did not succeed). A first run without
+            # any status file is no gap.
+            if health.has_status_files and health.missed_since_success:
+                last = health.last_success.isoformat() if health.last_success else "nie"
+                safe_notify(
+                    self.notifier,
+                    NOTIFICATION_TITLE,
+                    f"Verpasste Dry-Run-Läufe: {len(health.missed_since_success)}, "
+                    f"letzter erfolgreicher Lauf: {last}.",
+                )
+        except Exception:  # noqa: BLE001 - the check must never stop the run
+            logger.warning("Prüfung auf verpasste Läufe fehlgeschlagen.", exc_info=True)
 
     def _finish(
         self,

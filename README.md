@@ -630,6 +630,30 @@ good run. The launchd job needs no change: the retries happen inside the one
 process it starts. If the Mac sleeps at 22:30, launchd starts the run when it
 wakes up; if it is switched off, that day's run is skipped.
 
+Missed runs: `main.py --check-health` reads the `run-status-<date>.json`
+files of the portfolio's report directory and nothing else (no network, no
+credentials, no bot run):
+
+```bash
+.venv/bin/python main.py --check-health --portfolio portfolio.json
+```
+
+It prints a short German summary (last successful run, weekdays of the last
+7 days without a succeeded run) and exits with code 1 if the run is
+overdue, otherwise 0; when overdue it also logs a WARNING and shows a local
+macOS notification. Rules (`backtesting/run_health.py`): every weekday is
+expected to have a run (holidays are not known, so they count as missed);
+today only counts once `--run-at` plus the retry window
+(`--retries` x `--retry-delay`) plus 15 minutes has passed, by default
+23:15; days before the first status file are not counted; an unreadable
+status file counts as not succeeded. Overdue means more than two expected
+runs have passed since the last success, or no status file shows a success
+at all. Each normal run does the same check before it starts (today
+excluded): missed weekdays are logged as a WARNING, and if the runs right
+before it were missed it shows one notification. The check never blocks or
+fails the run. The weekly `summary` lists the run-status outcomes and missed
+weekdays of its period when status files exist.
+
 ### Weekly summary (read-only)
 
 `summary` condenses the verified `rebalance-<date>.json` plans in a report

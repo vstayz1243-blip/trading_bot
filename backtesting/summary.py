@@ -4,6 +4,9 @@
 daily refresh writes into a report directory and, where one exists, the
 matching ``dry-run-<date>.json`` journal of the rebalancing bot.
 ``render_markdown`` turns the result into a short German Markdown page.
+Where the bot wrote ``run-status-<date>.json`` files, the page also lists
+their outcomes and the weekdays without a succeeded run
+(``backtesting/run_health.py``).
 
 Nothing here contacts a broker, reads credentials or submits an order; plan
 reports that fail verification are skipped and counted, never trusted.
@@ -14,11 +17,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 from backtesting.reporting import BacktestReportError, load_rebalance_report
+from backtesting.run_health import RunStatusEntry, check_run_health
 
 PLAN_PREFIX = "rebalance-"
 JOURNAL_PREFIX = "dry-run-"
@@ -85,11 +89,18 @@ class RebalanceSummary:
     skipped: int
     skipped_files: tuple[str, ...] = field(default_factory=tuple)
     unreadable_journals: tuple[str, ...] = field(default_factory=tuple)
+    # Run-status files of the bot in the period and weekdays without a
+    # succeeded run (from the first status file on, today excluded).
+    run_statuses: tuple[RunStatusEntry, ...] = field(default_factory=tuple)
+    missed_runs: tuple[date, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         if self.start > self.end:
             raise ValueError("start must not be after end.")
-        for name in ("runs", "assets", "skipped_files", "unreadable_journals"):
+        for name in (
+            "runs", "assets", "skipped_files", "unreadable_journals",
+            "run_statuses", "missed_runs",
+        ):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         if self.skipped != len(self.skipped_files):
             raise ValueError("skipped must count skipped_files.")
@@ -165,12 +176,21 @@ def summarize_reports(
         runs.append(run)
         reports.append(report)
 
+    # Today's run may still be going on, so today is never counted as missed.
+    health = check_run_health(
+        report_dir, datetime.combine(today, time.max), days=days, exclude_today=True
+    )
+    run_status = {
+        "run_statuses": tuple(e for e in health.entries if start <= e.day <= today),
+        "missed_runs": health.missed,
+    }
+
     if not reports:
         return RebalanceSummary(
             start=start, end=today, runs=(), assets=(), band=None, every_days=None,
             max_abs_deviation=None, last_rebalance=None, next_due=None,
             skipped=len(skipped), skipped_files=tuple(sorted(skipped)),
-            unreadable_journals=tuple(unreadable),
+            unreadable_journals=tuple(unreadable), **run_status,
         )
 
     latest = reports[-1]
@@ -221,6 +241,7 @@ def summarize_reports(
         skipped=len(skipped),
         skipped_files=tuple(sorted(skipped)),
         unreadable_journals=tuple(unreadable),
+        **run_status,
     )
 
 
@@ -285,7 +306,33 @@ def render_markdown(summary: RebalanceSummary) -> str:
             )
         lines.append("")
 
+    if summary.run_statuses or summary.missed_runs:
+        lines += [
+            "## Lauf-Status des Bots",
+            "",
+            "| Datum | Ergebnis | Versuche |",
+            "|---|---|---:|",
+        ]
+        for entry in summary.run_statuses:
+            outcome = (
+                "nicht lesbar" if entry.unreadable
+                else "erfolgreich" if entry.succeeded
+                else "fehlgeschlagen"
+            )
+            lines.append(f"| {entry.day.isoformat()} | {outcome} | {entry.attempts} |")
+        lines += [
+            "",
+            "Verpasste Werktage: "
+            + (", ".join(day.isoformat() for day in summary.missed_runs) or "keine"),
+            "",
+        ]
+
     warnings = []
+    if summary.missed_runs:
+        warnings.append(
+            f"{len(summary.missed_runs)} Werktag(e) ohne erfolgreichen Bot-Lauf: "
+            + ", ".join(day.isoformat() for day in summary.missed_runs)
+        )
     for run in summary.stale_runs:
         warnings.append(f"Veraltete Kursdaten im Lauf vom {run.day.isoformat()}.")
     if summary.skipped:

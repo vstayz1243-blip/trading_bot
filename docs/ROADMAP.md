@@ -358,6 +358,15 @@ gleich gewichtet.
   Jeder Lauf schreibt `run-status-<Datum>.json`; nach dem letzten
   Fehlversuch kommt eine lokale macOS-Mitteilung, `--once` endet mit
   Exit-Code 1. Der launchd-Job bleibt unverändert.
+- [x] Verpasste Läufe (14.12.2026): `main.py --check-health` liest nur die
+  `run-status-<Datum>.json`-Dateien (kein Netz, keine Zugangsdaten, kein
+  Bot-Lauf), nennt den letzten erfolgreichen Lauf und die Werktage ohne
+  erfolgreichen Lauf und endet mit Exit-Code 1 samt Warnung und
+  macOS-Mitteilung, wenn mehr als zwei erwartete Läufe seit dem letzten
+  Erfolg fehlen. Feiertage kennt die Prüfung nicht; der heutige Tag zählt
+  erst nach 22:30 plus Wiederholungsfenster (Standard 23:15). Jeder normale
+  Lauf prüft vorher dasselbe und warnt, ohne den Lauf zu blockieren; die
+  Wochenübersicht listet die Lauf-Status und verpassten Werktage.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 

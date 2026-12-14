@@ -291,3 +291,43 @@ def test_assets_dropped_from_the_portfolio_do_not_raise_band_warnings(tmp_path):
     assert by_name["C"].in_latest is False
     assert "C" not in [asset.asset for asset in summary.outside_band]
     assert "C" not in render_markdown(summary).split("## Warnungen")[-1]
+
+
+def write_status(report_dir: Path, day: date, succeeded: bool):
+    path = report_dir / f"run-status-{day.isoformat()}.json"
+    path.write_text(json.dumps({
+        "date": day.isoformat(),
+        "succeeded": succeeded,
+        "attempts": [{"attempt": 1, "succeeded": succeeded}],
+        "dry_run": True,
+        "orders_submitted": False,
+    }), encoding="utf-8")
+
+
+def test_run_status_outcomes_and_missed_weekdays_are_listed(tmp_path):
+    # TODAY is Thursday 2026-12-10; Mon ok, Tue failed, Wed missing.
+    write_plan(tmp_path, date(2026, 12, 7))
+    write_status(tmp_path, date(2026, 12, 7), True)
+    write_status(tmp_path, date(2026, 12, 8), False)
+    (tmp_path / "run-status-2026-12-10.json").write_text("{broken", encoding="utf-8")
+
+    summary = summarize_reports(tmp_path, days=7, today=TODAY)
+
+    assert [entry.day for entry in summary.run_statuses] == [
+        date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 10),
+    ]
+    # Today is never counted as missed, even with a broken status file.
+    assert summary.missed_runs == (date(2026, 12, 8), date(2026, 12, 9))
+    markdown = render_markdown(summary)
+    assert "## Lauf-Status des Bots" in markdown
+    assert "| 2026-12-07 | erfolgreich | 1 |" in markdown
+    assert "| 2026-12-08 | fehlgeschlagen | 1 |" in markdown
+    assert "| 2026-12-10 | nicht lesbar | 0 |" in markdown
+    assert "2 Werktag(e) ohne erfolgreichen Bot-Lauf: 2026-12-08, 2026-12-09" in markdown
+
+
+def test_without_run_status_files_the_page_is_unchanged(tmp_path):
+    write_plan(tmp_path, date(2026, 12, 9))
+    summary = summarize_reports(tmp_path, today=TODAY)
+    assert summary.run_statuses == () and summary.missed_runs == ()
+    assert "Lauf-Status" not in render_markdown(summary)
