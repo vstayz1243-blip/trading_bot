@@ -505,6 +505,19 @@ lower drawdown counts as better). Annual return here uses 252 bars per
 year. The bootstrap can only reshuffle the history it is given: it does not
 invent crises that history lacks.
 
+### Momentum rotation (research only)
+
+`momentum` tests a monthly rotation (roadmap Stage 4): at the close of each
+month's first bar, rank the assets by their trailing return over
+`--lookback-months` (21 bars each), hold the best `--top-n` with equal
+weights, and leave a slot in cash if its asset did not beat cash
+(`--absolute-filter cash|zero|none`). Trades fill at the next open. The
+static portfolio (`--static-rebalance-bars 252 --static-band 0.03`) and
+buy-and-hold run over the same bars with the same costs (`--costs-from
+portfolio.json`) and tax model; the output adds pre-tax returns, turnover,
+taxes, both halves and, with `--bootstrap-samples`, intervals against the
+static portfolio. The module is not used by the bot or any execution path.
+
 ### Savings plan in the portfolio backtest
 
 `portfolio --contribution 500 --contribution-bars 21` adds 500 every 21 bars
@@ -623,6 +636,28 @@ band and the next due date (`last_rebalance` plus `every_days`). Reports that
 fail verification are skipped and counted under the warnings, as are stale
 data and assets outside the band. It only reads files: no broker is
 contacted and no order is submitted.
+
+A `{date}` in the `--out` path becomes the last day of the period
+(`YYYY-MM-DD`), so `--out reports/rebalance/weekly-summary-{date}.md` keeps
+one file per week instead of overwriting the previous one.
+
+Weekly run on macOS (not installed by default): `scripts/summary_launchd.sh`
+is a launchd template like `scripts/rebalance_launchd.sh`. It runs the
+summary above with `--days 7` and
+`--out reports/rebalance/weekly-summary-{date}.md` on Fridays at 23:00,
+after the daily 22:30 run (`--time HH:MM` changes it):
+
+```bash
+scripts/summary_launchd.sh --print      # show the plist, change nothing
+scripts/summary_launchd.sh --install    # install com.tradingbot.weekly-summary
+scripts/summary_launchd.sh --uninstall  # remove it again
+```
+
+`--install` writes `~/Library/LaunchAgents/com.tradingbot.weekly-summary.plist`
+for the current user; nothing is installed until you run it. The script
+refuses a checkout without the summary command or `.venv`, and only notes a
+missing `reports/rebalance`. Console output goes to
+`reports/launchd-weekly-summary.log`. The job is read-only like `summary`.
 
 ### Signal report (read-only)
 

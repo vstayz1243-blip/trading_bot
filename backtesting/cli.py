@@ -35,6 +35,7 @@ from backtesting.reporting import (
     save_signal_report,
     save_walk_forward_report,
 )
+from backtesting.momentum import ABSOLUTE_FILTERS
 from backtesting.portfolio import PortfolioConfig
 from backtesting.service import BacktestService
 from backtesting.signals import STALE_AFTER_DAYS, build_signal_report
@@ -75,6 +76,9 @@ BOOTSTRAP_COMMAND = "bootstrap"
 REBALANCE_COMMAND = "rebalance"
 REFRESH_COMMAND = "refresh"
 SUMMARY_COMMAND = "summary"
+SUMMARY_DATE_PLACEHOLDER = "{date}"
+MOMENTUM_COMMAND = "momentum"
+MAX_MOMENTUM_CONFIGS = 12
 
 
 class HistoricalDataProvider(Protocol):
@@ -1508,16 +1512,35 @@ def build_summary_parser() -> argparse.ArgumentParser:
         "--report-dir", type=Path, required=True, help="Directory with rebalance-*.json."
     )
     parser.add_argument("--days", type=int, default=7, help="Days to summarize (default 7).")
-    parser.add_argument("--out", type=Path, help="Also write the Markdown to this file.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help=(
+            "Also write the Markdown to this file. "
+            f"{SUMMARY_DATE_PLACEHOLDER} in the path becomes the last day of the "
+            "period (YYYY-MM-DD), e.g. reports/rebalance/weekly-summary-{date}.md."
+        ),
+    )
     return parser
 
 
+def resolve_summary_out(out: Path, end: date) -> Path:
+    """Replace ``{date}`` in ``out`` with ``end`` as YYYY-MM-DD."""
+    return Path(str(out).replace(SUMMARY_DATE_PLACEHOLDER, end.isoformat()))
+
+
 def run_summary_cli(args: argparse.Namespace, today: date | None = None) -> str:
-    """Render the summary of ``args.report_dir``; write it to ``args.out``."""
+    """Render the summary of ``args.report_dir``; write it to ``args.out``.
+
+    A ``{date}`` placeholder in ``args.out`` is resolved to the last day of
+    the period, and ``args.out`` is updated to the path actually written.
+    """
     from backtesting.summary import render_markdown, summarize_reports
 
-    markdown = render_markdown(summarize_reports(args.report_dir, args.days, today))
+    summary = summarize_reports(args.report_dir, args.days, today)
+    markdown = render_markdown(summary)
     if args.out is not None:
+        args.out = resolve_summary_out(args.out, summary.end)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(markdown, encoding="utf-8")
     return markdown
@@ -1659,6 +1682,214 @@ def format_bootstrap(source, result) -> str:
         "in which the strategy beat the benchmark (lower drawdown counts as "
         "better). Annual return uses 252 bars per year."
     )
+    return "\n".join(lines)
+
+
+def build_momentum_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli momentum",
+        description=(
+            "Research only (roadmap Stage 4): monthly momentum rotation "
+            "across verified snapshots, compared with the static portfolio "
+            "(yearly band rebalancing) and buy-and-hold on the same bars, "
+            "costs and tax model. Not used by the bot."
+        ),
+    )
+    parser.add_argument(
+        "--snapshots",
+        required=True,
+        type=_path_list,
+        help="Comma-separated .json/.csv snapshots, one per asset.",
+    )
+    parser.add_argument(
+        "--lookback-months",
+        type=_int_list,
+        default=(6, 9, 12),
+        help="Trailing return windows in months of 21 bars (default: 6,9,12).",
+    )
+    parser.add_argument(
+        "--top-n",
+        type=_int_list,
+        default=(2, 3),
+        help="Numbers of assets held (default: 2,3).",
+    )
+    parser.add_argument(
+        "--absolute-filter",
+        choices=ABSOLUTE_FILTERS,
+        default="cash",
+        help=(
+            "Hold a selected asset only if its trailing return beats cash "
+            "(default), zero, or always (none)."
+        ),
+    )
+    parser.add_argument(
+        "--warmup-bars",
+        type=int,
+        help="Bars before trading (default: the longest lookback).",
+    )
+    parser.add_argument(
+        "--static-rebalance-bars",
+        type=int,
+        default=252,
+        help="Rebalancing interval of the static portfolio (default: 252).",
+    )
+    parser.add_argument(
+        "--static-band",
+        type=float,
+        default=0.03,
+        help="Band of the static portfolio's rebalancing (default: 0.03).",
+    )
+    parser.add_argument("--initial-capital", type=float, default=100_000.0)
+    parser.add_argument("--fee-rate", type=float, default=0.0)
+    parser.add_argument("--slippage-rate", type=float, default=0.001)
+    parser.add_argument(
+        "--costs-from",
+        type=Path,
+        help="Take fee and slippage from a portfolio file (its \"costs\").",
+    )
+    parser.add_argument(
+        "--cash-rate",
+        type=float,
+        default=0.0,
+        help="Annual interest on uninvested cash (default: 0).",
+    )
+    _add_tax_arguments(parser)
+    parser.add_argument(
+        "--bootstrap-samples",
+        type=int,
+        default=0,
+        help="Bootstrap every run against the static portfolio (0: off).",
+    )
+    parser.add_argument("--block-bars", type=int, default=63)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--report", type=Path, help="Optional verified JSON report.")
+    return parser
+
+
+def run_momentum_cli(args: argparse.Namespace):
+    """Return (report path or None, study)."""
+    from backtesting.bootstrap import BootstrapConfig
+    from backtesting.momentum import BARS_PER_MONTH, MomentumConfig, run_momentum_study
+    from backtesting.reporting import save_momentum_report
+
+    snapshots = {}
+    for path in args.snapshots:
+        snapshot = load_snapshot(path)
+        asset = snapshot.metadata.ticker.upper()
+        if asset in snapshots:
+            raise ValueError(f"Two snapshots are for {asset}.")
+        snapshots[asset] = snapshot
+    fee_rate, slippage_rate = args.fee_rate, args.slippage_rate
+    if args.costs_from is not None:
+        from backtesting.portfolio_file import load_portfolio_file
+
+        costs = load_portfolio_file(args.costs_from).backtest_config
+        fee_rate, slippage_rate = costs.fee_rate, costs.slippage_rate
+    backtest_config = BacktestConfig(
+        initial_capital=args.initial_capital,
+        fee_rate=fee_rate,
+        slippage_rate=slippage_rate,
+        cash_rate=args.cash_rate,
+    )
+    tax_config = _tax_config(args)
+    if tax_config is not None:
+        unknown = (set(tax_config.exemptions) | tax_config.non_funds) - set(snapshots)
+        if unknown:
+            raise ValueError(
+                f"--tax-exemptions or --tax-non-funds name unknown assets: {sorted(unknown)}."
+            )
+    configs = [
+        MomentumConfig(months * BARS_PER_MONTH, top_n, args.absolute_filter)
+        for months in args.lookback_months
+        for top_n in args.top_n
+    ]
+    if len(configs) > MAX_MOMENTUM_CONFIGS:
+        raise ValueError(
+            f"At most {MAX_MOMENTUM_CONFIGS} configurations; keep the set small "
+            "and fixed in advance."
+        )
+    bootstrap_config = None
+    if args.bootstrap_samples:
+        bootstrap_config = BootstrapConfig(
+            samples=args.bootstrap_samples, block_bars=args.block_bars, seed=args.seed
+        )
+    study = run_momentum_study(
+        {asset: snapshot.bars for asset, snapshot in snapshots.items()},
+        configs,
+        backtest_config,
+        tax_config,
+        warmup_bars=args.warmup_bars,
+        static_rebalance_bars=args.static_rebalance_bars,
+        static_band=args.static_band,
+        bootstrap_config=bootstrap_config,
+    )
+    path = None
+    if args.report is not None:
+        path = save_momentum_report(
+            args.report,
+            snapshots=snapshots,
+            study=study,
+            backtest_config=backtest_config,
+            tax_config=tax_config,
+        )
+    return path, study
+
+
+def format_momentum(study: dict[str, Any]) -> str:
+    lines = [
+        f"{len(study['assets'])} assets, {study['start'][:10]} to "
+        f"{study['end'][:10]} ({study['bars']} bars after {study['warmup_bars']} "
+        "warm-up bars). Research only.",
+        f"{'run':24s} {'pre-tax':>8s} {'taxed':>7s} {'sold':>7s} {'max DD':>7s} "
+        f"{'sharpe':>7s} {'turn/y':>7s} {'fills':>6s} {'taxes':>10s} "
+        f"{'tax sale':>10s} {'1st half':>9s} {'2nd half':>9s}",
+    ]
+
+    def number(value, pattern="{:7.2f}"):
+        return pattern.format(value) if value is not None else f"{'-':>7s}"
+
+    for row in study["rows"]:
+        first, second = row["halves"]
+        lines.append(
+            f"{row['label']:24s} {row['pre_tax_annual_return_pct']:8.2f} "
+            f"{row['annual_return_pct']:7.2f} "
+            f"{number(row['after_sale_annual_return_pct'])} "
+            f"{row['max_drawdown_pct']:7.1f} {row['sharpe_ratio']:7.2f} "
+            f"{row['annual_turnover_pct']:6.0f}% {row['fills']:6d} "
+            f"{row['taxes_paid']:10,.0f} {row['liquidation_tax']:10,.0f} "
+            f"{first['annual_return_pct']:9.2f} {second['annual_return_pct']:9.2f}"
+        )
+    lines.append(
+        "Returns in % p.a.: pre-tax, taxed (tax withheld, no final sale), "
+        "sold (after the tax of a final sale). turn/y: one-way turnover per "
+        "year. Halves: taxed equity, split at the middle bar "
+        f"({study['rows'][0]['halves'][1]['start'][:10]})."
+    )
+    bootstrap = study.get("bootstrap")
+    if bootstrap:
+        lines.append(
+            f"Bootstrap against static ({bootstrap['config']['samples']} samples, "
+            f"blocks of {bootstrap['config']['block_bars']} bars, seed "
+            f"{bootstrap['config']['seed']}): difference [interval], share better"
+        )
+        for label, metrics in bootstrap["results"].items():
+            cells = []
+            for metric, name, pattern in (
+                ("annual_return_pct", "p.a.", "{:+.1f}"),
+                ("sharpe_ratio", "sharpe", "{:+.2f}"),
+                ("max_drawdown_pct", "DD", "{:+.1f}"),
+            ):
+                value = metrics[metric]
+                difference = value["difference"]
+                marker = "*" if value["significant"] else ""
+                cells.append(
+                    f"{name} {pattern.format(difference['point'])} "
+                    f"[{pattern.format(difference['low'])}; "
+                    f"{pattern.format(difference['high'])}]{marker} "
+                    f"{value['share_better'] * 100:.0f}%"
+                )
+            lines.append(f"  {label:22s} " + " | ".join(cells))
+        lines.append("*: interval excludes zero; lower drawdown counts as better.")
     return "\n".join(lines)
 
 
@@ -1932,6 +2163,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_bootstrap(source, result))
         if report_path is not None:
             print(f"Verified bootstrap report: {report_path}")
+        return 0
+
+    if arguments and arguments[0] == MOMENTUM_COMMAND:
+        momentum_parser = build_momentum_parser()
+        momentum_args = momentum_parser.parse_args(arguments[1:])
+        try:
+            report_path, study = run_momentum_cli(momentum_args)
+        except (OSError, ValueError, TypeError) as exc:
+            momentum_parser.error(str(exc))
+        print(format_momentum(study))
+        if report_path is not None:
+            print(f"Verified momentum report: {report_path}")
         return 0
 
     if arguments and arguments[0] == CONVERT_COMMAND:
