@@ -75,6 +75,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RUN_AT = time(22, 30)
 JOURNAL_PREFIX = "dry-run-"
+# Every scheduled deposit a run assumed, by run date. Unlike the journals
+# (named after the date of the prices, so a day without new prices
+# overwrites the previous one) entries here are never overwritten by a
+# later day.
+DEPOSIT_LEDGER = "deposit-ledger.json"
 DEPOSIT_NOTE = (
     "Einzahlung nur angenommen: Im Dry-Run wird kein Geld bewegt und der "
     "Bestand nicht verändert."
@@ -266,10 +271,11 @@ def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
     """The portfolio's deposit to assume on ``today``, or 0.
 
     A monthly deposit is assumed on the first run on or after its day of
-    the month, a single one on the first run on or after its date. Earlier
-    dry-run journals in ``report_dir`` tell whether a run already assumed
-    it; a run again on the same day assumes it again (and overwrites that
-    day's journal).
+    the month, a single one on the first run on or after its date. The
+    deposit ledger (and, for runs before it existed, the dry-run journals)
+    in ``report_dir`` tell whether an earlier day already assumed it; a run
+    again on the same day assumes it again. An unreadable ledger assumes no
+    deposit, so the plan never spends money that may not be there.
     """
     deposit = portfolio.deposit
     if deposit is None:
@@ -284,6 +290,21 @@ def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
             return 0.0
         start = deposit.on
         on = deposit.on.isoformat()
+    try:
+        ledger = _read_deposit_ledger(portfolio.report_dir)
+    except ValueError:
+        logger.warning(
+            "Einzahlungs-Protokoll %s nicht lesbar; keine Einzahlung angenommen.",
+            portfolio.report_dir / DEPOSIT_LEDGER,
+        )
+        return 0.0
+    for entry in ledger:
+        if (
+            start <= date.fromisoformat(entry["date"]) < today
+            and entry.get("every") == deposit.every
+            and entry.get("on") == on
+        ):
+            return 0.0
     for path in sorted(portfolio.report_dir.glob(f"{JOURNAL_PREFIX}*.json")):
         try:
             journal = json.loads(path.read_text(encoding="utf-8"))
@@ -301,6 +322,65 @@ def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
         ):
             return 0.0
     return float(deposit.amount)
+
+
+def _read_deposit_ledger(report_dir: Path) -> list[dict[str, Any]]:
+    """Entries of the deposit ledger; [] if there is none.
+
+    Raises ``ValueError`` if the file exists but is not a valid ledger.
+    """
+    path = Path(report_dir) / DEPOSIT_LEDGER
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        entries = data["entries"]
+        if not isinstance(entries, list):
+            raise TypeError("entries must be a list")
+        for entry in entries:
+            date.fromisoformat(entry["date"])
+            float(entry["amount"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ValueError(f"Invalid deposit ledger {path}.") from exc
+    return entries
+
+
+def record_deposit(
+    report_dir: Path, day: date, every: str, on: str | None, amount: float
+) -> Path:
+    """Note in the ledger that the run of ``day`` assumed this deposit.
+
+    A second run on the same day replaces that day's entry. The file is
+    written atomically.
+    """
+    path = Path(report_dir) / DEPOSIT_LEDGER
+    try:
+        entries = _read_deposit_ledger(report_dir)
+    except ValueError:
+        # Keep the broken file for inspection; start a fresh ledger.
+        broken = path.with_name(f"{path.name}.broken")
+        path.replace(broken)
+        logger.warning("Einzahlungs-Protokoll ungültig, gesichert als %s.", broken)
+        entries = []
+    entries = [
+        entry
+        for entry in entries
+        if not (
+            entry["date"] == day.isoformat()
+            and entry.get("every") == every
+            and entry.get("on") == on
+        )
+    ]
+    entries.append({"date": day.isoformat(), "every": every, "on": on, "amount": float(amount)})
+    entries.sort(key=lambda entry: entry["date"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(
+        json.dumps({"entries": entries}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+    return path
 
 
 def next_run(now: datetime, run_at: time = DEFAULT_RUN_AT) -> datetime:
@@ -377,7 +457,8 @@ class RebalanceBot:
         """Refresh data, plan, check limits and write the dry-run journal."""
         self._check_dry_run()
         portfolio = load_portfolio_file(self.portfolio_path)
-        scheduled = scheduled_deposit(portfolio, self.clock().date())
+        run_day = self.clock().date()
+        scheduled = scheduled_deposit(portfolio, run_day)
         contribution = scheduled + self.deposit
         options: dict[str, Any] = {}
         if self.holdings_loader is not None:
@@ -462,6 +543,14 @@ class RebalanceBot:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(journal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         logger.info("Dry-Run-Journal: %s", path)
+        if scheduled > 0:
+            record_deposit(
+                portfolio.report_dir,
+                run_day,
+                portfolio.deposit.every,
+                portfolio.deposit.on.isoformat() if portfolio.deposit.on else None,
+                scheduled,
+            )
         return path
 
     async def run_guarded(self) -> Path:

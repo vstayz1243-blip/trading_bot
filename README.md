@@ -617,8 +617,11 @@ template sets both but no deposit, because the amount is personal. Orders then
 pass the portfolio risk limits as usual. In the dry run nothing moves: the
 holdings stay read-only, and the journal's `"deposit"` block (`amount`,
 `scheduled`, `one_off`, `"assumed": true` and a note) marks the money as
-assumed. Earlier journals in `report_dir` decide whether this month's deposit
-was already assumed. If the real deposit already shows up as cash in the
+assumed. `report_dir/deposit-ledger.json` records each day a deposit was
+assumed and decides whether this month's deposit was already assumed; unlike
+the journals, which are named after the date of the prices, a day without new
+prices (an exchange holiday) cannot overwrite it. An unreadable ledger assumes
+no deposit. If the real deposit already shows up as cash in the
 holdings on that day (Trading 212 source with `invest_cash`), it is counted
 twice in that day's plan; pick a `day` before the money arrives.
 

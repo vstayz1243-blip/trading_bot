@@ -626,3 +626,66 @@ def test_main_passes_a_one_off_deposit_only_with_once(monkeypatch, tmp_path):
         asyncio.run(main.main(["--portfolio", str(path), "--deposit", "250"]))
     with pytest.raises(SystemExit):
         main.build_parser().parse_args(["--deposit", "-5"])
+
+
+def test_a_day_without_new_prices_does_not_assume_the_deposit_twice(tmp_path):
+    # The journal is named after the date of the prices. On an exchange
+    # holiday the run of the next day overwrites the journal that recorded
+    # the deposit; the deposit ledger still knows it was assumed.
+    path = deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 15})
+
+    def run(day):
+        bot = RebalanceBot(
+            path,
+            # The prices stay those of 9 December: every run writes the same journal.
+            refresh=lambda portfolio, contribution=0.0: (
+                tmp_path / "plan.json",
+                plan_with([], {"A": 0.0}),
+            ),
+            clock=lambda: datetime(2026, 12, day, 22, 30, tzinfo=timezone.utc),
+        )
+        return json.loads(bot.run_once().read_text())["deposit"]["scheduled"]
+
+    assert run(15) == 500.0
+    assert run(16) == 0.0  # overwrites the journal of the 15th
+    assert run(17) == 0.0  # before the fix: 500 again
+    ledger = json.loads((tmp_path / "reports" / "deposit-ledger.json").read_text())
+    assert ledger == {
+        "entries": [{"date": "2026-12-15", "every": "monthly", "on": None, "amount": 500.0}]
+    }
+
+
+def test_a_rerun_on_the_same_day_keeps_one_ledger_entry(tmp_path):
+    from datetime import date
+
+    from bot.rebalance_bot import record_deposit
+
+    reports = tmp_path / "reports"
+    record_deposit(reports, date(2026, 12, 15), "monthly", None, 500.0)
+    record_deposit(reports, date(2026, 12, 15), "monthly", None, 500.0)
+    record_deposit(reports, date(2026, 12, 1), "once", "2026-12-01", 1000.0)
+
+    ledger = json.loads((reports / "deposit-ledger.json").read_text())
+    assert [entry["date"] for entry in ledger["entries"]] == ["2026-12-01", "2026-12-15"]
+
+
+def test_an_unreadable_deposit_ledger_assumes_no_deposit(tmp_path):
+    from datetime import date
+
+    from backtesting.portfolio_file import load_portfolio_file
+    from bot.rebalance_bot import record_deposit, scheduled_deposit
+
+    portfolio = load_portfolio_file(
+        deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 3})
+    )
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "deposit-ledger.json").write_text("{not json")
+
+    # Better no deposit than one that may already have been planned.
+    assert scheduled_deposit(portfolio, date(2026, 12, 4)) == 0.0
+
+    # Recording keeps the broken file aside and starts a valid ledger.
+    record_deposit(reports, date(2026, 12, 4), "monthly", None, 500.0)
+    assert (reports / "deposit-ledger.json.broken").read_text() == "{not json"
+    assert scheduled_deposit(portfolio, date(2026, 12, 5)) == 0.0
