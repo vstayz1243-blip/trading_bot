@@ -1,0 +1,137 @@
+# Go-Live-Checkliste
+
+> **Wichtig:** `DRY_RUN` ist in `config/settings.py` fest auf `True` gesperrt
+> (`dry_run: Literal[True]`, zusätzlich `demo_orders_enabled: Literal[False]`).
+> Ob und wann diese Sperre jemals aufgehoben wird, ist **ausschließlich
+> Daniels Entscheidung**. Diese Checkliste und die zugehörigen Schutzmechanismen
+> schalten nichts frei; sie beschreiben nur, was vorher erfüllt sein muss.
+
+## 1. Schutzschichten (Reihenfolge der Prüfung)
+
+Jede Order muss **alle** Schichten passieren. Die neuen Sperren blockieren nur
+zusätzlich; keine bestehende Prüfung wurde entfernt oder gelockert.
+
+1. `DRY_RUN=True` – `OrderExecutor.execute` gibt `NOT_SUBMITTED` zurück, bevor
+   irgendeine andere Prüfung oder ein Broker-Aufruf erfolgt.
+2. Demo-only-Client – `client/trading212.py` akzeptiert nur die Demo-API.
+3. `demo_orders_enabled=False` – Client und Executor verweigern Orders.
+4. Persistente Ausführungssperre (`data/order_execution_state.json`) nach
+   unklaren Ausführungen.
+5. Risikolimits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`, `MIN_CONFIDENCE`,
+   Portfolio-Limits des Rebalancing-Bots).
+6. **Kill-Switch** (neu).
+7. **Einmalige Go-Live-Bestätigung** (neu).
+8. **Tageslimit für das Ordervolumen** (neu, Standard 1.000 €).
+
+Die Sperren 6–8 werden über `execution.order_guards.guard_order_submission`
+geprüft, und zwar unmittelbar vor jedem Broker-Aufruf:
+
+| Orderpfad | Prüfung |
+| --- | --- |
+| `OrderExecutor.execute` (LLM-Modus, `bot/trading_bot.py`) | Vorprüfung vor dem Setzen der Ausführungssperre |
+| `OrderExecutor._execute_buy` → `place_market_order` | direkt davor |
+| `OrderExecutor._execute_sell` → `cancel_order` / `place_market_order` | jeweils direkt davor |
+| `OrderExecutor._place_and_verify_stop` → `place_stop_order` | direkt davor |
+| `client/trading212.py` `_request` (jeder Nicht-GET-Request) | direkt vor dem HTTP-Request, inkl. Reservierung des Tagesvolumens |
+| Legacy `trading212/client.py` `post` / `delete` | direkt vor dem HTTP-Request; Markt-/Limit-Orders sind dort immer gesperrt (kein Ordervolumen bekannt) |
+
+Der Rebalancing-Bot (`bot/rebalance_bot.py`) importiert keinen Broker-Code
+und schreibt nur ein Dry-Run-Journal. Ein statischer Test
+(`test/test_order_guards.py`) schlägt fehl, sobald ein Orderpfad ohne diese
+Prüfung entsteht.
+
+## 2. Kill-Switch
+
+Sofortiger Stopp aller Order-Requests (Kauf, Verkauf, Stop-Loss, Storno):
+
+```bash
+# Variante A: Datei im Repository-Root anlegen
+touch STOP_TRADING
+
+# Variante B: Umgebungsvariable für den Bot-Prozess
+export TRADING_BOT_STOP=1
+```
+
+- Der Pfad der Datei ist über `SETTINGS.kill_switch_path` konfigurierbar
+  (Standard: `<repo>/STOP_TRADING`, git-ignoriert).
+- `TRADING_BOT_STOP` blockiert bei jedem Wert außer leer oder `0`.
+- Kann die Prüfung selbst nicht durchgeführt werden (z. B. fehlende
+  Leserechte), wird die Order blockiert (fail closed).
+- Lesende Abfragen (Positionen, offene Orders) bleiben möglich, damit ein
+  manueller Abgleich weiterhin funktioniert.
+- Achtung: Auch ein Stop-Loss nach einem Kauf wird blockiert. Wird der
+  Kill-Switch mitten in einer Ausführung aktiv, bleibt die persistente
+  Ausführungssperre bestehen und die Position muss manuell geprüft werden.
+- Aufheben: `rm STOP_TRADING` bzw. `unset TRADING_BOT_STOP` – erst nach
+  geklärter Ursache.
+
+## 3. Einmalige Go-Live-Bestätigung
+
+Jede Nicht-Dry-Run-Order (Demo wie Live) verlangt zusätzlich die Datei
+`live_confirmation.json` im Repository-Root (git-ignoriert). Sie enthält
+Datum, Kontomodus (`demo` oder `live`) und die exakten Limits, für die sie
+bestätigt wurde. Die Order wird blockiert, wenn die Datei fehlt, ungültig
+ist, für einen anderen Kontomodus gilt, in der Zukunft datiert ist oder die
+aktuellen Limits (inkl. Tageslimit) von den bestätigten abweichen.
+
+Erstellen (nur interaktiv, nur durch Daniel):
+
+```bash
+.venv/bin/python -m execution.live_confirmation --account-mode demo
+```
+
+Das Skript zeigt die Limits an und verlangt die exakte Phrase, z. B.
+`ICH GEBE ECHTE ORDERS IM DEMO-KONTO FREI`. Eine vorhandene Datei wird nie
+überschrieben; nach einer Limitänderung muss sie manuell gelöscht und neu
+erstellt werden. **Die Datei allein schaltet keine Order frei** – `DRY_RUN`
+bleibt gesperrt.
+
+## 4. Tageslimit für das Ordervolumen
+
+- Standard: 1.000 € pro Kalendertag (lokale Zeit), konfigurierbar über
+  `SETTINGS.daily_notional_limit`.
+- Journal: eine Datei pro Tag unter `data/daily_notional/YYYY-MM-DD.json`
+  (git-ignoriert). Das Volumen wird **vor** dem Broker-Aufruf reserviert,
+  eine Order mit unklarem Ausgang zählt also mit.
+- Zählt Markt-Käufe und -Verkäufe. Schützende Stop-Loss-Verkäufe und
+  Stornierungen verbrauchen kein Budget, verlangen aber ein lesbares Journal.
+- Unlesbares/ungültiges Journal oder unbekanntes Ordervolumen → Order
+  blockiert (fail closed).
+- Bekannte Einschränkung: Das Volumen wird aus Menge × Entscheidungskurs in
+  **Instrumentenwährung** berechnet. Vor einem Go-Live muss es in
+  Kontowährung (EUR) umgerechnet werden (siehe Bedingungen unten).
+
+## 5. Bedingungen, bevor `DRY_RUN` überhaupt erwogen wird
+
+Alle Punkte müssen erfüllt und dokumentiert sein. Die Entscheidung trifft
+Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
+
+- [ ] Strategie über einen ausreichend langen Zeitraum im Dry-Run beobachtet;
+      Journal und Backtests (ohne Look-ahead, mit Gebühren und Slippage)
+      stimmen plausibel überein.
+- [ ] Komplette Testsuite grün: `.venv/bin/python -m pytest -q`.
+- [ ] Ordervolumen des Tageslimits in EUR (inkl. Wechselkurs) statt in
+      Instrumentenwährung berechnet.
+- [ ] Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`, Portfolio-Limits,
+      Tageslimit) bewusst festgelegt und schriftlich begründet.
+- [ ] Kill-Switch manuell getestet (Datei und Umgebungsvariable) – Order
+      wird blockiert, Lesezugriffe funktionieren.
+- [ ] Reconciliation-Ablauf (`reconcile_pending_execution`) geübt; Umgang mit
+      `data/order_execution_state.json` dokumentiert.
+- [ ] Zunächst Demo-Konto: eigene, bewusste Code-Änderung für
+      `demo_orders_enabled` (getrennt reviewt), Go-Live-Bestätigung für
+      `demo` erstellt, mehrere Tage beobachtet.
+- [ ] Für ein Live-Konto wäre zusätzlich eine bewusste Erweiterung des
+      Demo-only-Clients nötig (eigenes Review), plus eine neue Bestätigung
+      mit `--account-mode live`.
+- [ ] `credentials.json` und `.env` sind nicht im Git und nicht in Logs.
+- [ ] Benachrichtigung bei Fehlern (z. B. `bot/run_guard.py`) funktioniert.
+- [ ] Rollback-Plan: `touch STOP_TRADING`, offene Orders in Trading 212
+      prüfen, `DRY_RUN` zurück auf `True`.
+
+## 6. Was diese Änderung bewusst NICHT tut
+
+- Sie ändert weder `DRY_RUN`, `demo_orders_enabled`, `MIN_CONFIDENCE` noch
+  irgendeinen Limitwert.
+- Sie erstellt keine `live_confirmation.json` und keine `STOP_TRADING`-Datei.
+- Sie sendet keine Orders; alle Tests nutzen Mocks/Fakes.

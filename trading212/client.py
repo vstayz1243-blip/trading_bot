@@ -5,6 +5,13 @@ from typing import Any
 import requests
 from requests.auth import HTTPBasicAuth
 
+from execution.order_guards import (
+    OrderGuard,
+    account_mode_for,
+    classify_broker_write,
+    guard_order_submission,
+)
+
 from .exceptions import (
     Trading212AuthenticationError,
     Trading212BadRequestError,
@@ -30,6 +37,11 @@ class Trading212Client:
         )
 
         self.credentials_path = Path(credentials_path)
+
+        # Additional go-live guards for every write request. This legacy
+        # client cannot provide an order notional, so new market/limit
+        # orders through it are always blocked by the daily notional guard.
+        self.order_guard = OrderGuard.from_settings()
 
         self.key, self.secret = self._load_credentials()
 
@@ -127,6 +139,25 @@ class Trading212Client:
 
         raise Trading212Error(message)
 
+    def _guard_write(
+        self,
+        method: str,
+        endpoint: str,
+        payload: Any,
+    ) -> None:
+        """Kill switch, go-live confirmation and daily limit; fail closed."""
+        guard_order_submission(
+            getattr(self, "order_guard", None),
+            kind=classify_broker_write(method, endpoint, payload),
+            ticker=payload.get("ticker") if isinstance(payload, dict) else None,
+            quantity=(
+                payload.get("quantity") if isinstance(payload, dict) else None
+            ),
+            notional=None,
+            account_mode=account_mode_for(getattr(self, "base_url", None)),
+            reserve=True,
+        )
+
     def get(
         self,
         endpoint: str,
@@ -148,6 +179,8 @@ class Trading212Client:
     ) -> Any:
         """Send a POST request."""
 
+        self._guard_write("POST", endpoint, kwargs.get("json"))
+
         response = self.session.post(
             self._build_url(endpoint),
             **kwargs,
@@ -161,6 +194,8 @@ class Trading212Client:
         **kwargs,
     ) -> Any:
         """Send a DELETE request."""
+
+        self._guard_write("DELETE", endpoint, kwargs.get("json"))
 
         response = self.session.delete(
             self._build_url(endpoint),

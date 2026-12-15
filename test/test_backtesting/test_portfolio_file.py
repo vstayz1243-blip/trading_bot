@@ -145,3 +145,77 @@ def test_invest_cash_buys_underweight_assets_before_the_rebalancing_is_due(tmp_p
 
     with pytest.raises(ValueError):
         load_portfolio_file(write_portfolio(tmp_path, rule={"invest_cash": "yes"}))
+
+
+def test_hard_band_turns_on_the_tax_aware_mode_and_is_reported(tmp_path):
+    assert load_portfolio_file(write_portfolio(tmp_path)).rule.hard_band is None
+    path = write_portfolio(
+        tmp_path, rule={"band": 0.03, "every_days": 365, "hard_band": 0.10}
+    )
+    portfolio = load_portfolio_file(path)
+    assert portfolio.rule.hard_band == 0.10
+
+    report_path, plan = run_refresh(portfolio, provider_factory=FakeProvider, now=lambda: NOW)
+
+    # 7000 A (+20 pts) is outside the hard band: sold back to target.
+    assert [(o.side, o.asset) for o in plan.orders] == [("SELL", "AAA.DE"), ("BUY", "BBB.DE")]
+    report = load_rebalance_report(report_path)
+    assert report["rule"]["hard_band"] == 0.10
+    assert report["orders"][0]["realised_gain"] == pytest.approx(plan.orders[0].realised_gain)
+    assert report["allowance_left"] == 0.0
+
+    for bad in ({"band": 0.05, "hard_band": 0.03}, {"hard_band": "wide"}):
+        with pytest.raises(ValueError):
+            load_portfolio_file(write_portfolio(tmp_path, rule=bad))
+
+
+def test_the_ucits_template_is_valid():
+    portfolio = load_portfolio_file("examples/portfolio.ucits.json")
+    assert portfolio.rule.hard_band is not None
+    assert portfolio.rule.hard_band >= portfolio.rule.band
+    assert portfolio.tax_config.allowance == 1000.0
+    assert portfolio.rule.buys == "most_underweight"
+    assert portfolio.rule.min_order == 25.0
+    # The template assumes no deposit; the amount is personal.
+    assert portfolio.deposit is None
+
+
+def test_deposit_and_buy_options_are_read_from_the_portfolio_file(tmp_path):
+    from datetime import date
+
+    plain = load_portfolio_file(write_portfolio(tmp_path))
+    assert plain.deposit is None
+    assert (plain.rule.buys, plain.rule.min_order) == ("proportional", 1.0)
+
+    portfolio = load_portfolio_file(write_portfolio(
+        tmp_path,
+        rule={"min_order": 25, "buys": "most_underweight"},
+        deposit={"amount": 500, "every": "monthly", "day": 3},
+    ))
+    assert (portfolio.rule.buys, portfolio.rule.min_order) == ("most_underweight", 25.0)
+    assert (portfolio.deposit.amount, portfolio.deposit.every, portfolio.deposit.day) == (
+        500.0, "monthly", 3,
+    )
+    once = load_portfolio_file(write_portfolio(
+        tmp_path, deposit={"amount": 1000, "every": "once", "on": "2026-12-15"}
+    ))
+    assert once.deposit.on == date(2026, 12, 15)
+
+
+@pytest.mark.parametrize(
+    "deposit",
+    [
+        {"amount": 0},
+        {"amount": -50},
+        {"every": "monthly"},
+        {"amount": 500, "every": "weekly"},
+        {"amount": 500, "day": 31},
+        {"amount": 500, "every": "once"},
+        {"amount": 500, "every": "monthly", "on": "2026-12-15"},
+        {"amount": 500, "colour": "red"},
+        500,
+    ],
+)
+def test_invalid_deposits_are_rejected(tmp_path, deposit):
+    with pytest.raises(ValueError):
+        load_portfolio_file(write_portfolio(tmp_path, deposit=deposit))

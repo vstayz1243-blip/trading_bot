@@ -1,6 +1,11 @@
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+
+
+# Repository root; the default location of the local safety files below.
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,6 +23,13 @@ class RuntimeSettings:
 
     dry_run: Literal[True] = True
     demo_orders_enabled: Literal[False] = False
+
+    # Additional go-live safeguards (see execution/order_guards.py). They
+    # only ever block orders; none of them can enable order execution.
+    kill_switch_path: str = str(REPO_ROOT / "STOP_TRADING")
+    live_confirmation_path: str = str(REPO_ROOT / "live_confirmation.json")
+    daily_notional_journal_dir: str = str(REPO_ROOT / "data" / "daily_notional")
+    daily_notional_limit: float = 1000.0
 
     def __post_init__(self) -> None:
         if (
@@ -65,6 +77,23 @@ class RuntimeSettings:
             or self.ollama_max_concurrent < 1
         ):
             raise ValueError("ollama_max_concurrent must be a positive integer.")
+
+        for name in (
+            "kill_switch_path",
+            "live_confirmation_path",
+            "daily_notional_journal_dir",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string.")
+
+        if (
+            isinstance(self.daily_notional_limit, bool)
+            or not isinstance(self.daily_notional_limit, (int, float))
+            or not math.isfinite(self.daily_notional_limit)
+            or self.daily_notional_limit <= 0
+        ):
+            raise ValueError("daily_notional_limit must be positive and finite.")
 
         if self.dry_run is not True:
             raise ValueError("dry_run is locked to True.")

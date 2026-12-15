@@ -7,6 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from execution.order_guards import (
+    OrderGuard,
+    account_mode_for,
+    guard_order_submission,
+)
 from services.stop_loss_verifier import StopLossVerifier
 from strategy.decision import Action, TradingDecision
 
@@ -32,6 +37,12 @@ class OrderExecutionError(RuntimeError):
     """Orderausführung wurde aus Sicherheitsgründen abgebrochen."""
 
 
+def _default_order_guard() -> OrderGuard:
+    """Production guards from ``SETTINGS`` (kill switch, go-live
+    confirmation, daily notional limit)."""
+    return OrderGuard.from_settings()
+
+
 class OrderExecutor:
     def __init__(
         self,
@@ -41,6 +52,7 @@ class OrderExecutor:
         position_wait_attempts: int = 5,
         position_wait_interval: float = 1.0,
         state_path: str | Path = "data/order_execution_state.json",
+        order_guard: Any = None,
     ) -> None:
         if not isinstance(dry_run, bool):
             raise TypeError("dry_run muss bool sein.")
@@ -86,6 +98,11 @@ class OrderExecutor:
         self.position_wait_attempts = position_wait_attempts
         self.position_wait_interval = float(position_wait_interval)
         self.state_path = Path(state_path)
+        # Zusätzliche Go-Live-Sperren; sie blockieren nur und ersetzen keine
+        # der bestehenden Prüfungen.
+        self.order_guard = (
+            order_guard if order_guard is not None else _default_order_guard()
+        )
 
     # ------------------------------------------------------------------
     # Einstiegspunkt
@@ -141,10 +158,22 @@ class OrderExecutor:
         self._require_demo_execution()
         self._ensure_not_blocked()
 
+        reference_price = decision.current_price
+
+        # Frühe Prüfung der zusätzlichen Sperren, bevor eine persistente
+        # Ausführungssperre gesetzt wird. Die verbindliche Prüfung erfolgt
+        # zusätzlich unmittelbar vor jedem Broker-Aufruf.
+        self._guard_broker_call(
+            kind="market_buy" if decision.action == Action.BUY else "market_sell",
+            ticker=ticker,
+            quantity=quantity,
+            notional=self._notional(quantity, reference_price),
+        )
+
         if decision.action == Action.BUY:
-            result = self._execute_buy(ticker, quantity)
+            result = self._execute_buy(ticker, quantity, reference_price)
         else:
-            result = self._execute_sell(ticker, quantity)
+            result = self._execute_sell(ticker, quantity, reference_price)
 
         # Die Sperre wird nur aufgehoben, wenn die komplette Ausführung
         # inklusive der erforderlichen Positions-/Stop-Prüfungen erfolgreich war.
@@ -396,6 +425,48 @@ class OrderExecutor:
     # ------------------------------------------------------------------
     # Allgemeine Sicherheitsprüfungen
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _notional(quantity: float, reference_price: Any) -> float | None:
+        """Ordervolumen aus Menge und Referenzkurs; None, wenn unbekannt.
+
+        Der Referenzkurs ist der Kurs der Entscheidung in Instrumenten-
+        währung. Ein unbekannter Kurs blockiert die Order im Order-Guard.
+        """
+        if (
+            isinstance(reference_price, bool)
+            or not isinstance(reference_price, (int, float))
+            or not math.isfinite(reference_price)
+            or reference_price <= 0
+        ):
+            return None
+        return abs(float(quantity)) * float(reference_price)
+
+    def _guard_broker_call(
+        self,
+        *,
+        kind: str,
+        ticker: str,
+        quantity: float,
+        notional: float | None,
+    ) -> None:
+        """Kill-Switch, Go-Live-Bestätigung und Tageslimit prüfen.
+
+        Wird unmittelbar vor jedem Broker-Aufruf ausgeführt (nur Prüfung;
+        die Reservierung des Tagesvolumens übernimmt der Client direkt vor
+        dem HTTP-Request).
+        """
+        guard_order_submission(
+            self.order_guard,
+            kind=kind,
+            ticker=ticker,
+            quantity=quantity,
+            notional=notional,
+            account_mode=account_mode_for(
+                getattr(self.trading212, "base_url", None)
+            ),
+            reserve=False,
+        )
 
     def _require_demo_execution(self) -> None:
         base_url = getattr(self.trading212, "base_url", None)
@@ -672,6 +743,13 @@ class OrderExecutor:
             stop_price,
         )
 
+        self._guard_broker_call(
+            kind="stop_loss",
+            ticker=ticker,
+            quantity=-quantity,
+            notional=None,
+        )
+
         try:
             created_order = self.trading212.place_stop_order(
                 ticker=ticker,
@@ -775,6 +853,7 @@ class OrderExecutor:
         self,
         ticker: str,
         quantity: float,
+        reference_price: float | None = None,
     ) -> dict[str, Any]:
         positions = self._get_positions()
         existing_position = self._find_position(ticker, positions)
@@ -814,11 +893,19 @@ class OrderExecutor:
 
         logger.warning("Demo-Kauforder: %s %.6f", ticker, quantity)
 
+        self._guard_broker_call(
+            kind="market_buy",
+            ticker=ticker,
+            quantity=quantity,
+            notional=self._notional(quantity, reference_price),
+        )
+
         # Exceptions bleiben absichtlich unhandled: die persistente Sperre
         # bleibt bei einem unklaren POST-Ergebnis erhalten.
         order = self.trading212.place_market_order(
             ticker=ticker,
             quantity=quantity,
+            reference_price=reference_price,
         )
 
         if not isinstance(order, dict):
@@ -868,6 +955,7 @@ class OrderExecutor:
         self,
         ticker: str,
         quantity: float,
+        reference_price: float | None = None,
     ) -> dict[str, Any]:
         positions = self._get_positions()
         position = self._find_position(ticker, positions)
@@ -939,6 +1027,13 @@ class OrderExecutor:
                     "Stop-Order hat keine gültige ID. Verkauf abgebrochen."
                 )
 
+            self._guard_broker_call(
+                kind="cancel",
+                ticker=ticker,
+                quantity=0.0,
+                notional=None,
+            )
+
             self.trading212.cancel_order(order_id)
 
             refreshed_orders = self._get_orders()
@@ -980,9 +1075,17 @@ class OrderExecutor:
             quantity,
         )
 
+        self._guard_broker_call(
+            kind="market_sell",
+            ticker=ticker,
+            quantity=-quantity,
+            notional=self._notional(quantity, reference_price),
+        )
+
         order = self.trading212.place_market_order(
             ticker=ticker,
             quantity=-quantity,
+            reference_price=reference_price,
         )
 
         if not isinstance(order, dict):

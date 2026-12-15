@@ -11,10 +11,27 @@ Safety:
 - Orders are never sent. The bot refuses to run unless ``SETTINGS.dry_run``
   is True, and it imports neither the broker client nor the order
   executor.
-- Every planned order passes the central ``RISK_LIMITS``: no order above
-  ``max_order_value`` and no buy that lifts a position above
-  ``max_position_value``. Orders the limits cut are marked ``LIMITED`` or
-  ``BLOCKED`` in the journal.
+- Every planned order passes the portfolio limits
+  ``PORTFOLIO_RISK_LIMITS``: no order above a share of the depot value
+  (capped in EUR) and no buy that lifts a position above its target weight
+  plus a margin (capped in EUR). With stale prices or an unusable depot
+  value every order is ``BLOCKED`` (fail closed). The single-stock
+  ``RISK_LIMITS`` can still be passed and work as before. Orders the limits
+  cut are marked ``LIMITED`` or ``BLOCKED`` in the journal, together with
+  the limits that applied.
+- A run that fails on a network outage is retried after a delay
+  (``bot/run_guard.py``); other errors, above all the dry-run check, fail at
+  once. The outcome goes to ``<report_dir>/run-status-<date>.json``; a final
+  failure also shows a local macOS notification.
+- Before each guarded run the earlier run-status files are checked
+  (``backtesting/run_health.py``); missed weekdays are logged as a warning
+  and, if the previous expected runs did not succeed, notified once. The
+  check never blocks or fails the run.
+- Deposits (savings plan) are only assumed: a ``"deposit"`` in the
+  portfolio file is planned once per month (or once), a one-off
+  ``deposit`` passed to the bot on its run. They add to the plan's cash and
+  buy the underweight assets; no money moves and the holdings stay
+  read-only. The journal marks the deposit as assumed.
 - Holdings come from the hand-kept JSON file, or with an injected
   ``holdings_loader`` from Trading 212 through a read-only wrapper
   (``bot/t212_holdings.py``); this module itself reads no credentials.
@@ -28,19 +45,45 @@ import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 from backtesting.cli import run_refresh
-from backtesting.portfolio_file import load_portfolio_file
+from backtesting.portfolio_file import PortfolioFile, load_portfolio_file
 from backtesting.rebalance import RebalancePlan
-from config.risk_limits import RISK_LIMITS, RiskLimits
+from backtesting.run_health import check_run_health
+from config.risk_limits import (
+    PORTFOLIO_RISK_LIMITS,
+    PortfolioRiskLimits,
+    RiskLimits,
+)
+from bot.run_guard import (
+    DEFAULT_RETRIES,
+    DEFAULT_RETRY_DELAY_MINUTES,
+    NOTIFICATION_TITLE,
+    MacNotifier,
+    Notifier,
+    attempt_record,
+    is_transient,
+    safe_notify,
+    write_run_status,
+)
 from config.settings import SETTINGS
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_RUN_AT = time(22, 30)
+JOURNAL_PREFIX = "dry-run-"
+# Every scheduled deposit a run assumed, by run date. Unlike the journals
+# (named after the date of the prices, so a day without new prices
+# overwrites the previous one) entries here are never overwritten by a
+# later day.
+DEPOSIT_LEDGER = "deposit-ledger.json"
+DEPOSIT_NOTE = (
+    "Einzahlung nur angenommen: Im Dry-Run wird kein Geld bewegt und der "
+    "Bestand nicht verändert."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,18 +97,94 @@ class CheckedOrder:
     price: float
     status: str  # OK, LIMITED or BLOCKED
     reason: str
+    order_cap: float | None = None
+    position_cap: float | None = None
+    # Planned tax and taxable gain of a sale, scaled to the checked quantity
+    # (an estimate: the allowance makes the tax not strictly proportional).
+    estimated_tax: float = 0.0
+    realised_gain: float = 0.0
+
+
+Limits = RiskLimits | PortfolioRiskLimits
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveLimits:
+    """The caps that apply to one plan, in EUR."""
+
+    order_cap: float
+    position_caps: dict[str, float]
+    blocked: str | None = None  # reason to block every order (fail closed)
+
+    def position_cap(self, asset: str) -> float:
+        return self.position_caps.get(asset, 0.0)
+
+
+def effective_limits(plan: RebalancePlan, limits: Limits) -> EffectiveLimits:
+    """Resolve ``limits`` to EUR caps for ``plan``.
+
+    Fixed ``RiskLimits`` apply as they are. ``PortfolioRiskLimits`` depend on
+    the depot value of the plan; with stale prices or an unusable depot value
+    they block every order instead of guessing.
+    """
+    if isinstance(limits, RiskLimits):
+        return EffectiveLimits(
+            limits.max_order_value,
+            {row.asset: limits.max_position_value for row in plan.rows},
+        )
+    if not isinstance(limits, PortfolioRiskLimits):
+        raise TypeError("limits must be RiskLimits or PortfolioRiskLimits.")
+    blocked = None
+    if plan.stale:
+        blocked = "stale prices"
+    elif limits.order_cap(plan.equity) <= 0:
+        blocked = "depot value unknown"
+    if blocked:
+        return EffectiveLimits(0.0, {row.asset: 0.0 for row in plan.rows}, blocked)
+    return EffectiveLimits(
+        limits.order_cap(plan.equity),
+        {row.asset: limits.position_cap(plan.equity, row.target_weight) for row in plan.rows},
+    )
+
+
+def limits_journal(plan: RebalancePlan, limits: Limits) -> dict[str, Any]:
+    """Configuration and resolved caps of ``limits`` for the journal."""
+    effective = effective_limits(plan, limits)
+    if isinstance(limits, RiskLimits):
+        config = {
+            "type": "fixed",
+            "max_order_value": limits.max_order_value,
+            "max_position_value": limits.max_position_value,
+        }
+    else:
+        config = {
+            "type": "portfolio",
+            "max_order_pct": limits.max_order_pct,
+            "max_position_over_target": limits.max_position_over_target,
+            "max_order_value": limits.max_order_value,
+            "max_position_value": limits.max_position_value,
+        }
+    return {
+        **config,
+        "equity": plan.equity,
+        "order_cap": effective.order_cap,
+        "position_caps": dict(effective.position_caps),
+        "blocked": effective.blocked,
+    }
 
 
 def apply_risk_limits(
-    plan: RebalancePlan, limits: RiskLimits = RISK_LIMITS
+    plan: RebalancePlan, limits: Limits = PORTFOLIO_RISK_LIMITS
 ) -> tuple[CheckedOrder, ...]:
-    """Cut each planned order to the central risk limits.
+    """Cut each planned order to the risk limits.
 
     Sales come first. When a sale is cut, it frees less cash than the plan
     assumed, so the buys are then scaled down to the cash that the cut
     sales (plus the cash and deposit of the plan) actually provide.
     """
     values = {row.asset: row.value for row in plan.rows}
+    effective = effective_limits(plan, limits)
+    order_cap = effective.order_cap
     step = 10 ** -limits.quantity_precision
 
     def floor_quantity(notional: float, price: float) -> float:
@@ -74,8 +193,11 @@ def apply_risk_limits(
         quantity = math.floor(notional / price / step + 1e-9) * step
         return round(quantity, limits.quantity_precision)
 
-    def checked_order(order, quantity, reasons) -> CheckedOrder:
+    def checked_order(order, quantity, reasons, position_cap=None) -> CheckedOrder:
+        if effective.blocked:
+            quantity, reasons = 0.0, [f"blocked: {effective.blocked}"]
         quantity = min(quantity, floor_quantity(order.notional, order.price) or quantity)
+        share = quantity / order.quantity if order.quantity > 0 else 0.0
         if quantity <= 0:
             status = "BLOCKED"
         elif reasons:
@@ -92,6 +214,10 @@ def apply_risk_limits(
             price=order.price,
             status=status,
             reason=", ".join(reasons) or "within limits",
+            order_cap=order_cap,
+            position_cap=position_cap,
+            estimated_tax=getattr(order, "estimated_tax", 0.0) * share,
+            realised_gain=getattr(order, "realised_gain", 0.0) * share,
         )
 
     results: dict[int, CheckedOrder] = {}
@@ -100,9 +226,9 @@ def apply_risk_limits(
         if order.side != "SELL":
             continue
         reasons = []
-        notional = min(order.notional, limits.max_order_value)
+        notional = min(order.notional, order_cap)
         if notional < order.notional:
-            reasons.append(f"max_order_value {limits.max_order_value:g}")
+            reasons.append(f"max_order_value {order_cap:g}")
         checked = checked_order(order, floor_quantity(notional, order.price), reasons)
         results[index] = checked
         share = checked.notional / order.notional if order.notional > 0 else 0.0
@@ -113,29 +239,148 @@ def apply_risk_limits(
         if order.side != "BUY":
             continue
         reasons = []
-        notional = min(order.notional, limits.max_order_value)
+        notional = min(order.notional, order_cap)
         if notional < order.notional:
-            reasons.append(f"max_order_value {limits.max_order_value:g}")
-        room = max(limits.max_position_value - values.get(order.asset, 0.0), 0.0)
+            reasons.append(f"max_order_value {order_cap:g}")
+        position_cap = effective.position_cap(order.asset)
+        room = max(position_cap - values.get(order.asset, 0.0), 0.0)
         if notional > room:
             notional = room
-            reasons.append(f"max_position_value {limits.max_position_value:g}")
-        buys.append((index, order, notional, reasons))
+            reasons.append(f"max_position_value {position_cap:g}")
+        buys.append((index, order, notional, reasons, position_cap))
 
     fee_rate = {
         index: (order.fee / order.notional if order.notional > 0 else 0.0)
-        for index, order, _, _ in buys
+        for index, order, _, _, _ in buys
     }
-    needed = sum(notional * (1 + fee_rate[index]) for index, _, notional, _ in buys)
+    needed = sum(notional * (1 + fee_rate[index]) for index, _, notional, _, _ in buys)
     budget = max(cash, 0.0)
     scale = min(1.0, budget / needed) if needed > 0 else 1.0
-    for index, order, notional, reasons in buys:
+    for index, order, notional, reasons, position_cap in buys:
         if scale < 1.0 - 1e-12:
             notional *= scale
             reasons = reasons + ["cash after limited sales"]
-        results[index] = checked_order(order, floor_quantity(notional, order.price), reasons)
+        results[index] = checked_order(
+            order, floor_quantity(notional, order.price), reasons, position_cap
+        )
 
     return tuple(results[index] for index in range(len(plan.orders)))
+
+
+def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
+    """The portfolio's deposit to assume on ``today``, or 0.
+
+    A monthly deposit is assumed on the first run on or after its day of
+    the month, a single one on the first run on or after its date. The
+    deposit ledger (and, for runs before it existed, the dry-run journals)
+    in ``report_dir`` tell whether an earlier day already assumed it; a run
+    again on the same day assumes it again. An unreadable ledger assumes no
+    deposit, so the plan never spends money that may not be there.
+    """
+    deposit = portfolio.deposit
+    if deposit is None:
+        return 0.0
+    if deposit.every == "monthly":
+        if today.day < deposit.day:
+            return 0.0
+        start = today.replace(day=deposit.day)
+        on = None
+    else:
+        if today < deposit.on:
+            return 0.0
+        start = deposit.on
+        on = deposit.on.isoformat()
+    try:
+        ledger = _read_deposit_ledger(portfolio.report_dir)
+    except ValueError:
+        logger.warning(
+            "Einzahlungs-Protokoll %s nicht lesbar; keine Einzahlung angenommen.",
+            portfolio.report_dir / DEPOSIT_LEDGER,
+        )
+        return 0.0
+    for entry in ledger:
+        if (
+            start <= date.fromisoformat(entry["date"]) < today
+            and entry.get("every") == deposit.every
+            and entry.get("on") == on
+        ):
+            return 0.0
+    for path in sorted(portfolio.report_dir.glob(f"{JOURNAL_PREFIX}*.json")):
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+            ran = datetime.fromisoformat(journal["generated_at"]).date()
+            earlier = journal.get("deposit") or {}
+            scheduled = float(earlier.get("scheduled") or 0.0)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            logger.warning("Dry-Run-Journal %s nicht lesbar; für die Einzahlung ignoriert.", path)
+            continue
+        if (
+            start <= ran < today
+            and scheduled > 0
+            and earlier.get("every") == deposit.every
+            and earlier.get("on") == on
+        ):
+            return 0.0
+    return float(deposit.amount)
+
+
+def _read_deposit_ledger(report_dir: Path) -> list[dict[str, Any]]:
+    """Entries of the deposit ledger; [] if there is none.
+
+    Raises ``ValueError`` if the file exists but is not a valid ledger.
+    """
+    path = Path(report_dir) / DEPOSIT_LEDGER
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        entries = data["entries"]
+        if not isinstance(entries, list):
+            raise TypeError("entries must be a list")
+        for entry in entries:
+            date.fromisoformat(entry["date"])
+            float(entry["amount"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ValueError(f"Invalid deposit ledger {path}.") from exc
+    return entries
+
+
+def record_deposit(
+    report_dir: Path, day: date, every: str, on: str | None, amount: float
+) -> Path:
+    """Note in the ledger that the run of ``day`` assumed this deposit.
+
+    A second run on the same day replaces that day's entry. The file is
+    written atomically.
+    """
+    path = Path(report_dir) / DEPOSIT_LEDGER
+    try:
+        entries = _read_deposit_ledger(report_dir)
+    except ValueError:
+        # Keep the broken file for inspection; start a fresh ledger.
+        broken = path.with_name(f"{path.name}.broken")
+        path.replace(broken)
+        logger.warning("Einzahlungs-Protokoll ungültig, gesichert als %s.", broken)
+        entries = []
+    entries = [
+        entry
+        for entry in entries
+        if not (
+            entry["date"] == day.isoformat()
+            and entry.get("every") == every
+            and entry.get("on") == on
+        )
+    ]
+    entries.append({"date": day.isoformat(), "every": every, "on": on, "amount": float(amount)})
+    entries.sort(key=lambda entry: entry["date"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(
+        json.dumps({"entries": entries}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+    return path
 
 
 def next_run(now: datetime, run_at: time = DEFAULT_RUN_AT) -> datetime:
@@ -156,13 +401,39 @@ class RebalanceBot:
         *,
         refresh: Callable[..., tuple[Path, RebalancePlan]] = run_refresh,
         holdings_loader: Callable[[], Any] | None = None,
-        limits: RiskLimits = RISK_LIMITS,
+        limits: Limits = PORTFOLIO_RISK_LIMITS,
         settings: Any = SETTINGS,
         clock: Callable[[], datetime] = datetime.now,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        retries: int = DEFAULT_RETRIES,
+        retry_delay: float = DEFAULT_RETRY_DELAY_MINUTES * 60,
+        notifier: Notifier | None = None,
+        notify_on_success: bool = False,
+        deposit: float = 0.0,
     ) -> None:
         if not isinstance(run_at, time):
             raise TypeError("run_at must be a datetime.time.")
+        if not isinstance(limits, (RiskLimits, PortfolioRiskLimits)):
+            raise TypeError("limits must be RiskLimits or PortfolioRiskLimits.")
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            raise ValueError("retries must be a non-negative integer.")
+        if (
+            isinstance(retry_delay, bool)
+            or not isinstance(retry_delay, (int, float))
+            or not math.isfinite(retry_delay)
+            or retry_delay < 0
+        ):
+            raise ValueError("retry_delay must be a non-negative number of seconds.")
+        if (
+            isinstance(deposit, bool)
+            or not isinstance(deposit, (int, float))
+            or not math.isfinite(deposit)
+            or deposit < 0
+        ):
+            raise ValueError("deposit must be a non-negative number of EUR.")
+        # One-off deposit assumed on every run of this bot (main.py allows
+        # it only with --once).
+        self.deposit = float(deposit)
         self.portfolio_path = Path(portfolio_path)
         self.run_at = run_at
         self.refresh = refresh
@@ -171,6 +442,10 @@ class RebalanceBot:
         self.settings = settings
         self.clock = clock
         self.sleep = sleep
+        self.retries = retries
+        self.retry_delay = float(retry_delay)
+        self.notifier = MacNotifier() if notifier is None else notifier
+        self.notify_on_success = notify_on_success
 
     def _check_dry_run(self) -> None:
         if getattr(self.settings, "dry_run", None) is not True:
@@ -182,10 +457,17 @@ class RebalanceBot:
         """Refresh data, plan, check limits and write the dry-run journal."""
         self._check_dry_run()
         portfolio = load_portfolio_file(self.portfolio_path)
+        run_day = self.clock().date()
+        scheduled = scheduled_deposit(portfolio, run_day)
+        contribution = scheduled + self.deposit
+        options: dict[str, Any] = {}
         if self.holdings_loader is not None:
-            plan_path, plan = self.refresh(portfolio, holdings_loader=self.holdings_loader)
-        else:
-            plan_path, plan = self.refresh(portfolio)
+            options["holdings_loader"] = self.holdings_loader
+        if contribution > 0:
+            # Only planned: the deposit is added to the plan's cash, nothing moves.
+            options["contribution"] = contribution
+            logger.info("Einzahlung angenommen (nur geplant): %.2f EUR", contribution)
+        plan_path, plan = self.refresh(portfolio, **options)
         checked = apply_risk_limits(plan, self.limits)
         self._check_dry_run()
 
@@ -213,11 +495,31 @@ class RebalanceBot:
             "stale": plan.stale,
             "due": plan.due,
             "reason": plan.reason,
-            "estimated_tax": plan.estimated_tax,
-            "risk_limits": {
-                "max_order_value": self.limits.max_order_value,
-                "max_position_value": self.limits.max_position_value,
+            "deposit": {
+                "amount": plan.contribution,
+                "scheduled": scheduled,
+                "one_off": self.deposit,
+                "every": portfolio.deposit.every if scheduled else None,
+                "on": (
+                    portfolio.deposit.on.isoformat()
+                    if scheduled and portfolio.deposit.on
+                    else None
+                ),
+                "assumed": plan.contribution > 0,
+                "note": DEPOSIT_NOTE if plan.contribution > 0 else None,
             },
+            "cash": plan.cash,
+            "cash_after": plan.cash_after,
+            "estimated_tax": plan.estimated_tax,
+            # Tax of the orders as checked against the limits (estimate).
+            "estimated_tax_checked": sum(order.estimated_tax for order in checked),
+            "tax": {
+                "tax_aware": plan.rule.hard_band is not None,
+                "hard_band": plan.rule.hard_band,
+                "allowance_used": plan.allowance_used,
+                "allowance_left": plan.allowance_left,
+            },
+            "risk_limits": limits_journal(plan, self.limits),
             "orders": [
                 {
                     "side": order.side,
@@ -229,15 +531,120 @@ class RebalanceBot:
                     "price": order.price,
                     "status": order.status,
                     "reason": order.reason,
+                    "order_cap": order.order_cap,
+                    "position_cap": order.position_cap,
+                    "estimated_tax": order.estimated_tax,
+                    "realised_gain": order.realised_gain,
                 }
                 for order in checked
             ],
         }
-        path = portfolio.report_dir / f"dry-run-{plan.as_of.date().isoformat()}.json"
+        path = portfolio.report_dir / f"{JOURNAL_PREFIX}{plan.as_of.date().isoformat()}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(journal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         logger.info("Dry-Run-Journal: %s", path)
+        if scheduled > 0:
+            record_deposit(
+                portfolio.report_dir,
+                run_day,
+                portfolio.deposit.every,
+                portfolio.deposit.on.isoformat() if portfolio.deposit.on else None,
+                scheduled,
+            )
         return path
+
+    async def run_guarded(self) -> Path:
+        """Run once; retry network failures, record and report the outcome.
+
+        Returns the journal path. After the last failed attempt the error is
+        raised again, once the status file is written and the notification
+        is sent.
+        """
+        day = self.clock()
+        self._warn_missed_runs(day)
+        attempts: list[dict[str, Any]] = []
+        for number in range(1, self.retries + 2):
+            started = self.clock()
+            try:
+                # run_once checks DRY_RUN itself, so every attempt does.
+                path = await asyncio.to_thread(self.run_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                attempts.append(attempt_record(number, started, self.clock(), exc))
+                if is_transient(exc) and number <= self.retries:
+                    logger.warning(
+                        "Lauf %d fehlgeschlagen (Netzwerk: %s). Neuer Versuch in %.0f Minuten.",
+                        number,
+                        type(exc).__name__,
+                        self.retry_delay / 60,
+                    )
+                    await self.sleep(self.retry_delay)
+                    continue
+                self._finish(day, attempts, None, exc)
+                raise
+            attempts.append(attempt_record(number, started, self.clock(), None))
+            self._finish(day, attempts, path, None)
+            return path
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _warn_missed_runs(self, now: datetime) -> None:
+        """Warn about earlier missed runs; never raises, never blocks."""
+        try:
+            report_dir = load_portfolio_file(self.portfolio_path).report_dir
+            health = check_run_health(report_dir, now, run_at=self.run_at, exclude_today=True)
+            if health.missed:
+                logger.warning(
+                    "Verpasste Rebalancing-Läufe (Werktage ohne erfolgreichen Lauf): %s",
+                    ", ".join(day.isoformat() for day in health.missed),
+                )
+            # Notify once per run, and only for a gap right before it (the
+            # previous expected runs did not succeed). A first run without
+            # any status file is no gap.
+            if health.has_status_files and health.missed_since_success:
+                last = health.last_success.isoformat() if health.last_success else "nie"
+                safe_notify(
+                    self.notifier,
+                    NOTIFICATION_TITLE,
+                    f"Verpasste Dry-Run-Läufe: {len(health.missed_since_success)}, "
+                    f"letzter erfolgreicher Lauf: {last}.",
+                )
+        except Exception:  # noqa: BLE001 - the check must never stop the run
+            logger.warning("Prüfung auf verpasste Läufe fehlgeschlagen.", exc_info=True)
+
+    def _finish(
+        self,
+        day: datetime,
+        attempts: list[dict[str, Any]],
+        journal: Path | None,
+        error: BaseException | None,
+    ) -> None:
+        status_path = None
+        try:
+            report_dir = load_portfolio_file(self.portfolio_path).report_dir
+            status_path = write_run_status(report_dir, day, attempts, journal)
+            logger.info("Lauf-Status: %s", status_path)
+        except Exception:  # noqa: BLE001 - must not mask the run's own outcome
+            logger.warning("Lauf-Status konnte nicht geschrieben werden.", exc_info=True)
+        if error is not None:
+            logger.error(
+                "Rebalancing-Lauf nach %d Versuch(en) fehlgeschlagen: %s: %s",
+                len(attempts),
+                type(error).__name__,
+                error,
+            )
+            safe_notify(
+                self.notifier,
+                NOTIFICATION_TITLE,
+                f"Dry-Run-Lauf fehlgeschlagen nach {len(attempts)} Versuch(en): "
+                f"{type(error).__name__}: {error}",
+            )
+        elif self.notify_on_success:
+            safe_notify(
+                self.notifier,
+                NOTIFICATION_TITLE,
+                f"Dry-Run-Lauf erfolgreich ({len(attempts)} Versuch(e)).",
+            )
 
     async def run(self) -> None:
         """Run once per weekday at ``run_at`` until cancelled."""
@@ -254,7 +661,7 @@ class RebalanceBot:
             logger.info("Nächster Lauf: %s", due.isoformat(timespec="minutes"))
             await self.sleep(max((due - now).total_seconds(), 0.0))
             try:
-                await asyncio.to_thread(self.run_once)
+                await self.run_guarded()
             except asyncio.CancelledError:
                 raise
             except Exception:

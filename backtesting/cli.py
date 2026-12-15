@@ -1392,11 +1392,14 @@ def run_rebalance_cli(args: argparse.Namespace):
 def _add_contribution_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--contribution",
+        "--deposit",
+        dest="contribution",
         type=float,
         default=0.0,
         help=(
-            "A deposit (savings plan) added to the cash; it buys the "
-            "underweight assets even when the rebalancing is not due."
+            "A one-off deposit (savings plan) added to the cash; it buys the "
+            "underweight assets even when the rebalancing is not due. Only "
+            "planned: no money is moved."
         ),
     )
     parser.add_argument(
@@ -1547,10 +1550,15 @@ def run_summary_cli(args: argparse.Namespace, today: date | None = None) -> str:
 
 
 def format_rebalance(plan) -> str:
+    tax_aware = (
+        f", tax-aware, hard band {plan.rule.hard_band:.1%}"
+        if plan.rule.hard_band is not None
+        else ""
+    )
     lines = [
         f"Rebalancing plan as of {plan.as_of.date()} "
         f"(band {plan.rule.band:.1%}, every {plan.rule.every_days} days"
-        f"{', no sells' if not plan.rule.sells else ''}).",
+        f"{', no sells' if not plan.rule.sells else ''}{tax_aware}).",
     ]
     if plan.stale:
         lines.append(
@@ -1573,12 +1581,19 @@ def format_rebalance(plan) -> str:
         lines.append("Estimated orders (at the last close, NOT submitted):")
         for order in plan.orders:
             tax = f", est. tax {order.estimated_tax:,.2f}" if order.estimated_tax else ""
+            if order.side == "SELL" and order.realised_gain:
+                tax += f", taxable gain {order.realised_gain:,.2f}"
             lines.append(
                 f"  {order.side:4s} {order.asset:10s} {order.quantity:12.4f} ~ "
                 f"{order.notional:12,.2f} (fee {order.fee:,.2f}{tax})"
             )
         lines.append(
             f"Estimated tax {plan.estimated_tax:,.2f} | cash after {plan.cash_after:,.2f}"
+        )
+    if plan.allowance_left is not None:
+        lines.append(
+            f"Allowance used before {plan.allowance_used:,.2f} | left after the plan "
+            f"{plan.allowance_left:,.2f}"
         )
     lines.append("Read-only report: nothing was sent to a broker.")
     return "\n".join(lines)

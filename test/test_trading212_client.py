@@ -11,6 +11,21 @@ from client.exceptions import (
 from client.trading212 import DEMO_BASE_URL, Trading212Client
 
 
+@pytest.fixture(autouse=True)
+def _confirmed_order_guard(monkeypatch, confirmed_order_guard):
+    """``make_client`` bypasses ``__init__``; give it a valid temporary
+    go-live guard setup (the guards are tested in test_order_guards.py)."""
+    monkeypatch.setattr(
+        Trading212Client,
+        "order_guard",
+        confirmed_order_guard,
+        raising=False,
+    )
+
+
+STOP_LOSS_PAYLOAD = {"ticker": "AAPL_US_EQ", "quantity": -2.0, "stopPrice": 95.0}
+
+
 def make_client():
     client = Trading212Client.__new__(Trading212Client)
     client.base_url = DEMO_BASE_URL
@@ -105,7 +120,7 @@ def test_post_server_error_is_not_retried():
     client.session.request.return_value = response
 
     with pytest.raises(Trading212OrderStatusUnknown):
-        client.post("/equity/orders/stop", json={})
+        client.post("/equity/orders/stop", json=STOP_LOSS_PAYLOAD)
 
     assert client.session.request.call_count == 1
 
@@ -121,7 +136,7 @@ def test_post_invalid_json_means_unknown_order_status():
     client.session.request.return_value = response
 
     with pytest.raises(Trading212OrderStatusUnknown):
-        client.post("/equity/orders/stop", json={})
+        client.post("/equity/orders/stop", json=STOP_LOSS_PAYLOAD)
 
     assert client.session.request.call_count == 1
 

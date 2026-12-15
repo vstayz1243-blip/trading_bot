@@ -269,9 +269,10 @@ die Streuung selbst der Schutz.
 - [x] 17 neue Tests, darunter: Bot verweigert den Lauf ohne `DRY_RUN`,
   importiert weder Broker noch Executor, Orders halten die Limits ein.
 
-Hinweis: Mit den heutigen Limits (500 € pro Order, 1.000 € pro Position)
-kürzt der Bot die Orders eines echten Portfolios stark. Das ist gewollt;
-die Limits bleiben unverändert, bis du anders entscheidest.
+Hinweis: Mit den damaligen Limits (500 € pro Order, 1.000 € pro Position)
+kürzte der Bot die Orders eines echten Portfolios stark. Seit dem
+14.12.2026 nutzt der Rebalancing-Bot eigene Portfolio-Limits (siehe
+„Offene Entscheidungen“, Punkt 2).
 
 ## Stage 9: Sparplan, Trading-212-Bestand, täglicher Lauf (erledigt, PR #8)
 
@@ -350,6 +351,56 @@ gleich gewichtet.
   und Dry-Run-Journale zusammen (Abweichung je Titel, nächster Termin,
   Order-Status, Warnungen). Nur lesend, sieben neue Tests.
 - [x] Gemergte Branches der PRs #3 bis #8 auf GitHub gelöscht.
+- [x] Netzwerkausfall (14.12.2026): Scheitert ein Lauf am Netz (kein WLAN,
+  Trading 212 oder Yahoo nicht erreichbar, leerer Kursabruf), versucht der
+  Bot es nach 15 Minuten erneut, höchstens zweimal (`--retries`,
+  `--retry-delay`). Andere Fehler und die DRY_RUN-Prüfung brechen sofort ab.
+  Jeder Lauf schreibt `run-status-<Datum>.json`; nach dem letzten
+  Fehlversuch kommt eine lokale macOS-Mitteilung, `--once` endet mit
+  Exit-Code 1. Der launchd-Job bleibt unverändert.
+- [x] Verpasste Läufe (14.12.2026): `main.py --check-health` liest nur die
+  `run-status-<Datum>.json`-Dateien (kein Netz, keine Zugangsdaten, kein
+  Bot-Lauf), nennt den letzten erfolgreichen Lauf und die Werktage ohne
+  erfolgreichen Lauf und endet mit Exit-Code 1 samt Warnung und
+  macOS-Mitteilung, wenn mehr als zwei erwartete Läufe seit dem letzten
+  Erfolg fehlen. Feiertage kennt die Prüfung nicht; der heutige Tag zählt
+  erst nach 22:30 plus Wiederholungsfenster (Standard 23:15). Jeder normale
+  Lauf prüft vorher dasselbe und warnt, ohne den Lauf zu blockieren; die
+  Wochenübersicht listet die Lauf-Status und verpassten Werktage.
+
+## Stage 11: Steuerbewusstes Rebalancing und Sparplan im Bot
+
+- [x] Steuerbewusst (opt-in, `"hard_band"` in der Regel der Portfolio-Datei,
+  UCITS-Vorlage: 0,05): Ist das Rebalancing fällig, kaufen zuerst Cash und
+  Einzahlung die untergewichteten Titel. Verkauft wird nur, wenn danach ein
+  Titel noch mehr als das harte Band abweicht: darüber zurück aufs Ziel,
+  darunter finanziert aus den übergewichteten Titeln mit dem kleinsten
+  steuerpflichtigen Gewinn je Euro (Verlust zuerst). Ohne `hard_band` bleibt
+  der Plan exakt wie bisher. Die 5 Punkte liegen zwischen den 3 und 10
+  Punkten aus Stage 9 (0,07 Punkte p. a. Unterschied); sie sind nicht
+  eigens getestet.
+- [x] Steuer je Order und gesamt im Plan und im Dry-Run-Journal, dazu der
+  steuerpflichtige Gewinn je Verkauf (FIFO, nach Teilfreistellung) und der
+  Sparer-Pauschbetrag vorher und danach. `"tax_year"` im Bestand setzt den
+  verbrauchten Freibetrag im neuen Jahr auf null.
+- Einschränkungen: Lose lassen sich nicht wählen (FIFO ist in Deutschland
+  Pflicht), deshalb wird je Titel gerankt. Der verbrauchte Freibetrag kommt
+  aus `allowance_used` im Bestand, nicht aus den Dry-Run-Journalen, weil
+  deren Orders nie ausgeführt wurden; er muss von Hand zur
+  Steuerbescheinigung passen. Mit Trading-212-Bestand ist jede Position ein
+  Los zum Durchschnittspreis, die Steuer also nur grob.
+- [x] Sparplan im Bot: `"deposit"` in der Portfolio-Datei (monatlich ab
+  einem Tag oder einmalig an einem Datum) und `main.py --once --deposit EUR`
+  für eine einmalige Einzahlung. Das Geld geht zuerst an die am stärksten
+  untergewichteten Titel (`"buys": "most_underweight"`), Orders unter
+  `"min_order"` (Vorlage: 25 €) entfallen, das Geld bleibt Cash. Danach
+  gelten wie immer die Portfolio-Limits. Im Dry-Run ist die Einzahlung nur
+  angenommen: Bestand unverändert, das Journal kennzeichnet sie
+  (`"assumed": true`). Ob die Monatsrate schon angenommen wurde, entscheiden
+  die früheren Journale. Einschränkung: Kommt das echte Geld schon am selben
+  Tag als Cash im Bestand an, zählt der Plan es an diesem Tag doppelt. Die
+  Mindestgröße prüft nur der Plan; eine Order, die erst die Limits kürzen,
+  kann darunter fallen.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 
@@ -481,9 +532,14 @@ Stage 3b/5 (keine Ausschüttungen, keine Kirchensteuer).
    Seit 2019 laufen beide fast gleich: Korrelation der Tagesrenditen 0,996,
    8,4 gegenüber 8,1 % p. a., Tracking Error 1,5 %. Die Yahoo-Daten von IBC3
    aus dem Auflagejahr 2018 sind lückenhaft und taugen nicht für Backtests.
-2. **Risiko-Limits für das Portfolio:** `MAX_ORDER_VALUE` (500 €) und
-   `MAX_POSITION_VALUE` (1.000 €) passen zu einer Einzelaktie, nicht zu
-   einem ganzen Portfolio. Ändern nur mit ausdrücklicher Freigabe.
+2. **Risiko-Limits für das Portfolio (entschieden 2026-12-14):** Der
+   Rebalancing-Bot nutzt eigene `PORTFOLIO_RISK_LIMITS`: höchstens 20 % des
+   Depotwerts pro Order (max. 2.500 €) und Zielgewicht + 5 Punkte pro
+   Position (max. 5.000 €). Bei veralteten Kursen oder unbrauchbarem
+   Depotwert wird jede Order blockiert. `MAX_ORDER_VALUE` (500 €) und
+   `MAX_POSITION_VALUE` (1.000 €) bleiben für den LLM-Modus und die
+   Ausführungsschicht unverändert. Rechnung:
+   `docs/proposals/risk-limits-2026-12-14.md`.
 3. **Tägliches Signal-Tracking:** Geplanter Lauf des Signal-Reports? Nur mit
    ausdrücklicher Freigabe, weil es eine dauerhafte Einrichtung ist.
 
@@ -491,5 +547,6 @@ Stage 3b/5 (keine Ausschüttungen, keine Kirchensteuer).
 
 - `DRY_RUN` bleibt `True`; es werden keine Orders gesendet.
 - Risiko-Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`) und
-  Ausführungssicherungen bleiben unverändert.
+  Ausführungssicherungen bleiben unverändert. Die Portfolio-Limits des
+  Rebalancing-Bots ändern sich nur mit ausdrücklicher Freigabe.
 - Commit und Push nur nach ausdrücklicher Freigabe.

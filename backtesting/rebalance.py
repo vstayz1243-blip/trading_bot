@@ -26,7 +26,23 @@ The rule:
   ``invest_cash`` the cash already in the account (for example a deposit
   entered in the holdings file) is invested the same way.
 - Buys are scaled down to the cash available after the sales, their fees
-  and their estimated tax, so the plan never borrows.
+  and their estimated tax, so the plan never borrows. With
+  ``buys="most_underweight"`` the money fills the largest shortfall first
+  (down to the level of the next one) instead of every shortfall in
+  proportion. Orders below ``min_order`` are skipped; their cash stays.
+
+Tax-aware mode (opt-in with ``hard_band``):
+
+- When due, the cash and the deposit first buy the underweight assets.
+- Only an asset that, after those buys, still deviates more than
+  ``hard_band`` from its target causes a sale: an asset above it is sold
+  back to its target; an asset below it is funded by selling the
+  overweight assets with the lowest taxable gain per euro sold first (a
+  loss first). Lots cannot be chosen: German brokers sell FIFO, so the
+  ranking is by asset and the gain is that of the oldest lots.
+- The tax estimate uses the allowance still left this year
+  (``Holdings.allowance_used``; reset when ``Holdings.tax_year`` is an
+  earlier year) and the partial exemption of each asset.
 """
 
 from __future__ import annotations
@@ -44,6 +60,7 @@ from backtesting.taxes import TaxAccount, TaxConfig
 
 # Orders below this notional are not worth placing.
 MIN_ORDER_NOTIONAL = 1.0
+BUY_ALLOCATIONS = ("proportional", "most_underweight")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,8 +89,15 @@ class Holdings:
     allowance_used: float = 0.0
     loss_pot: float = 0.0
     taxed_income: float = 0.0
+    # Calendar year ``allowance_used`` and ``taxed_income`` belong to; None
+    # means the year of the plan. An earlier year resets both to 0.
+    tax_year: int | None = None
 
     def __post_init__(self) -> None:
+        if self.tax_year is not None and (
+            isinstance(self.tax_year, bool) or not isinstance(self.tax_year, int)
+        ):
+            raise TypeError("tax_year must be a year or None.")
         for name in ("cash", "allowance_used", "loss_pot", "taxed_income"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
@@ -97,10 +121,32 @@ class RebalanceRule:
     band: float = 0.03
     every_days: int = 365
     sells: bool = True
+    # Tax-aware mode: cash buys first, then sell only what still deviates
+    # more than this. None keeps the plain band rule.
+    hard_band: float | None = None
+    # Smallest order worth placing; smaller ones are skipped, the cash stays.
+    min_order: float = MIN_ORDER_NOTIONAL
+    # How cash is split over the underweight assets: "proportional" to the
+    # shortfall, or "most_underweight" first.
+    buys: str = "proportional"
 
     def __post_init__(self) -> None:
         if isinstance(self.band, bool) or not isinstance(self.band, (int, float)) or not 0 <= self.band < 1:
             raise ValueError("band must be in [0, 1).")
+        if self.hard_band is not None and (
+            isinstance(self.hard_band, bool)
+            or not isinstance(self.hard_band, (int, float))
+            or not self.band <= self.hard_band < 1
+        ):
+            raise ValueError("hard_band must be in [band, 1) or None.")
+        if (
+            isinstance(self.min_order, bool)
+            or not isinstance(self.min_order, (int, float))
+            or not 0 < self.min_order < float("inf")
+        ):
+            raise ValueError("min_order must be a positive number.")
+        if self.buys not in BUY_ALLOCATIONS:
+            raise ValueError(f"buys must be one of {', '.join(BUY_ALLOCATIONS)}.")
         if isinstance(self.every_days, bool) or not isinstance(self.every_days, int) or self.every_days < 0:
             raise ValueError("every_days must be a non-negative integer.")
         if not isinstance(self.sells, bool):
@@ -128,6 +174,8 @@ class PlannedOrder:
     notional: float
     fee: float
     estimated_tax: float
+    # Taxable gain (FIFO, after the partial exemption) a sale realises.
+    realised_gain: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +193,10 @@ class RebalancePlan:
     stale: bool
     orders_submitted: bool = False
     contribution: float = 0.0
+    # Allowance of the year already used before and still left after the
+    # planned sales; None without a tax configuration.
+    allowance_used: float | None = None
+    allowance_left: float | None = None
 
 
 def build_rebalance_plan(
@@ -230,13 +282,16 @@ def build_rebalance_plan(
         f"Not due: {days_since} days since the last rebalance, "
         f"the rule waits {rule.every_days}."
     )
+    allowance_used = _allowance_used(holdings, tax_config, as_of)
     investing = contribution > 0 or (
-        invest_cash and holdings.cash >= MIN_ORDER_NOTIONAL
+        invest_cash and holdings.cash >= rule.min_order
     )
     if not due and not investing:
         return RebalancePlan(
             as_of, equity, holdings.cash, False, not_due_reason, rule, tuple(rows), (),
             0.0, holdings.cash, stale,
+            allowance_used=allowance_used,
+            allowance_left=_allowance_left(tax_config, allowance_used),
         )
 
     selling = due and rule.sells
@@ -245,40 +300,44 @@ def build_rebalance_plan(
     orders: list[PlannedOrder] = []
     cash = start_cash
     total_tax = 0.0
+    forced: list[str] = []
 
-    if selling:
-        for row in drifted:
-            if row.deviation <= 0:
-                continue
-            price = row.price * (1 - slippage)
-            quantity = min(row.deviation * equity / row.price, row.quantity)
-            notional = quantity * price
-            if notional < MIN_ORDER_NOTIONAL:
-                continue
-            fee = notional * fee_rate
-            tax = account.sell(row.asset, quantity, notional - fee, as_of) if account else 0.0
-            cash += notional - fee - tax
-            total_tax += tax
-            orders.append(PlannedOrder("SELL", row.asset, quantity, price, notional, fee, tax))
-
-    budget = max(cash, 0.0)
-    if selling and not investing:
-        # Back to target, only the assets outside the band.
-        wanted = {r.asset: -r.deviation * equity for r in drifted if r.deviation < 0}
+    if selling and rule.hard_band is not None:
+        orders, cash, total_tax, forced = _tax_aware_orders(
+            rows, prices, equity, cash, rule, backtest_config, account, holdings, tax_config, as_of
+        )
     else:
-        # Cash (and the deposit) buys every underweight asset, whatever the band.
-        wanted = {r.asset: -r.deviation * equity for r in rows if r.deviation < 0}
-    # Scaled down to the money available, in proportion to the shortfall.
-    needed = sum(amount * (1 + fee_rate) for amount in wanted.values())
-    scale = min(1.0, budget / needed) if needed > 0 else 1.0
-    amounts = {asset: amount * scale for asset, amount in wanted.items()}
-    for asset, notional in amounts.items():
-        if notional < MIN_ORDER_NOTIONAL:
-            continue
-        fee = notional * fee_rate
-        price = prices[asset] * (1 + slippage)
-        cash -= notional + fee
-        orders.append(PlannedOrder("BUY", asset, notional / price, price, notional, fee, 0.0))
+        if selling:
+            for row in drifted:
+                if row.deviation <= 0:
+                    continue
+                price = row.price * (1 - slippage)
+                quantity = min(row.deviation * equity / row.price, row.quantity)
+                notional = quantity * price
+                if notional < rule.min_order:
+                    continue
+                fee = notional * fee_rate
+                gain = _taxable_gain(holdings, tax_config, row.asset, quantity, notional - fee)
+                tax = account.sell(row.asset, quantity, notional - fee, as_of) if account else 0.0
+                cash += notional - fee - tax
+                total_tax += tax
+                orders.append(
+                    PlannedOrder("SELL", row.asset, quantity, price, notional, fee, tax, gain)
+                )
+
+        budget = max(cash, 0.0)
+        if selling and not investing:
+            # Back to target, only the assets outside the band.
+            wanted = {r.asset: -r.deviation * equity for r in drifted if r.deviation < 0}
+        else:
+            # Cash (and the deposit) buys every underweight asset, whatever the band.
+            wanted = {r.asset: -r.deviation * equity for r in rows if r.deviation < 0}
+        amounts = _allocate(wanted, budget, fee_rate, rule.buys)
+        for asset, notional in amounts.items():
+            if notional < rule.min_order:
+                continue
+            cash -= notional * (1 + fee_rate)
+            orders.append(_buy_order(asset, notional, prices[asset], fee_rate, slippage))
 
     if not due:
         reason = (
@@ -292,6 +351,23 @@ def build_rebalance_plan(
             if orders
             else "Due, but there is no cash to buy underweight assets."
         )
+    elif rule.hard_band is not None:
+        if forced:
+            reason = (
+                f"Due (tax-aware): after the cash buys {len(forced)} asset(s) still "
+                f"deviate more than {rule.hard_band:.1%}; sales with the lowest "
+                "taxable gain per euro come first."
+            )
+        elif orders:
+            reason = (
+                "Due (tax-aware): cash buys the underweight assets; nothing is sold, "
+                f"because no asset deviates more than {rule.hard_band:.1%} after the buys."
+            )
+        else:
+            reason = (
+                f"Due (tax-aware), but no asset deviates more than {rule.hard_band:.1%} "
+                "and there is no cash to buy underweight assets."
+            )
     elif not drifted:
         reason = f"Due, but no asset deviates more than {rule.band:.1%} from its target."
     elif not orders:
@@ -301,6 +377,7 @@ def build_rebalance_plan(
             f"Due: {len(drifted)} asset(s) deviate more than {rule.band:.1%} "
             "from their targets."
         )
+    allowance_after = account.allowance_used if account is not None else allowance_used
     return RebalancePlan(
         as_of=as_of,
         equity=equity,
@@ -314,7 +391,189 @@ def build_rebalance_plan(
         cash_after=cash,
         stale=stale,
         contribution=contribution,
+        allowance_used=allowance_used,
+        allowance_left=_allowance_left(tax_config, allowance_after),
     )
+
+
+def _allocate(
+    shortfalls: Mapping[str, float],
+    budget: float,
+    fee_rate: float,
+    method: str = "proportional",
+) -> dict[str, float]:
+    """Split ``budget`` (fees included) over ``shortfalls``, at most each one.
+
+    When the money is short, ``proportional`` scales every shortfall down by
+    the same factor; ``most_underweight`` fills the largest shortfall first
+    until it is as small as the next one, then both, and so on (water
+    filling), so the most underweight assets get the money.
+    """
+    budget = max(budget, 0.0)
+    needed = sum(amount * (1 + fee_rate) for amount in shortfalls.values())
+    if needed <= budget or needed <= 0:
+        return dict(shortfalls)
+    if method == "proportional":
+        scale = budget / needed
+        return {asset: amount * scale for asset, amount in shortfalls.items()}
+    # Water filling: every asset ends at most ``level`` short of its target.
+    money = budget / (1 + fee_rate)
+    ordered = sorted(shortfalls.values(), reverse=True)
+    level = 0.0
+    for count in range(1, len(ordered) + 1):
+        level = (sum(ordered[:count]) - money) / count
+        if count == len(ordered) or level >= ordered[count]:
+            break
+    return {asset: max(amount - level, 0.0) for asset, amount in shortfalls.items()}
+
+
+def _buy_order(
+    asset: str, notional: float, close: float, fee_rate: float, slippage: float
+) -> PlannedOrder:
+    price = close * (1 + slippage)
+    return PlannedOrder("BUY", asset, notional / price, price, notional, notional * fee_rate, 0.0)
+
+
+def _taxable_gain(
+    holdings: Holdings,
+    tax_config: TaxConfig | None,
+    asset: str,
+    quantity: float,
+    proceeds: float,
+) -> float:
+    """Gain of selling ``quantity`` FIFO for ``proceeds``, after the exemption."""
+    remaining = quantity
+    cost = 0.0
+    for lot in holdings.lots.get(asset, ()):
+        if remaining <= 0:
+            break
+        used = min(lot.quantity, remaining)
+        cost += used * lot.unit_cost
+        remaining -= used
+    exemption = tax_config.exemption(asset) if tax_config is not None else 0.0
+    return (proceeds - cost) * (1.0 - exemption)
+
+
+def _tax_aware_orders(
+    rows: Sequence[AssetRow],
+    prices: Mapping[str, float],
+    equity: float,
+    cash: float,
+    rule: RebalanceRule,
+    backtest_config: BacktestConfig,
+    account: TaxAccount | None,
+    holdings: Holdings,
+    tax_config: TaxConfig | None,
+    as_of: datetime,
+) -> tuple[list[PlannedOrder], float, float, list[str]]:
+    """Cash buys first; sell only what still deviates more than the hard band.
+
+    Returns (orders, cash after, total tax, assets outside the hard band).
+    """
+    fee_rate = backtest_config.fee_rate
+    slippage = backtest_config.slippage_rate
+    hard_band = float(rule.hard_band)
+    targets = {row.asset: row.target_weight for row in rows}
+    values = {row.asset: row.value for row in rows}
+    bought: dict[str, float] = {}
+
+    def deviation(asset: str) -> float:
+        return values[asset] / equity - targets[asset]
+
+    def underweight(assets) -> dict[str, float]:
+        return {a: -deviation(a) * equity for a in assets if deviation(a) < 0}
+
+    def buy(shortfalls: Mapping[str, float]) -> None:
+        nonlocal cash
+        for asset, notional in _allocate(shortfalls, cash, fee_rate, rule.buys).items():
+            if notional <= 0:
+                continue
+            cash -= notional * (1 + fee_rate)
+            bought[asset] = bought.get(asset, 0.0) + notional
+            values[asset] += notional / (1 + slippage)
+
+    # 1. The cash and the deposit buy the underweight assets.
+    buy(underweight(targets))
+
+    over = [a for a in targets if deviation(a) > hard_band]
+    under = [a for a in targets if deviation(a) < -hard_band]
+    orders: list[PlannedOrder] = []
+    total_tax = 0.0
+
+    if over or under:
+
+        def gain_per_euro(asset: str) -> float:
+            """Taxable gain per euro of selling the asset's excess (FIFO)."""
+            quantity = min(deviation(asset) * equity / prices[asset], holdings.quantity(asset))
+            notional = quantity * prices[asset] * (1 - slippage)
+            if notional <= 0:
+                return 0.0
+            proceeds = notional * (1 - fee_rate)
+            return _taxable_gain(holdings, tax_config, asset, quantity, proceeds) / notional
+
+        def sell(asset: str, value: float) -> None:
+            nonlocal cash, total_tax
+            quantity = min(value / prices[asset], holdings.quantity(asset))
+            price = prices[asset] * (1 - slippage)
+            notional = quantity * price
+            if notional < rule.min_order:
+                return
+            fee = notional * fee_rate
+            gain = _taxable_gain(holdings, tax_config, asset, quantity, notional - fee)
+            tax = account.sell(asset, quantity, notional - fee, as_of) if account else 0.0
+            cash += notional - fee - tax
+            total_tax += tax
+            values[asset] -= quantity * prices[asset]
+            orders.append(PlannedOrder("SELL", asset, quantity, price, notional, fee, tax, gain))
+
+        # 2. Assets above the hard band go back to their target.
+        for asset in sorted(over, key=gain_per_euro):
+            sell(asset, deviation(asset) * equity)
+
+        # 3. Assets below it are funded by the overweight assets with the
+        #    lowest taxable gain per euro (a loss first).
+        rate = tax_config.rate if tax_config is not None else 0.0
+        need = sum(-deviation(a) * equity for a in under) * (1 + fee_rate) - cash
+        others = [a for a in targets if a not in over and deviation(a) > 0]
+        for asset in sorted(others, key=gain_per_euro):
+            if need <= 0:
+                break
+            # Net cash per euro of value sold, at the full tax rate, so the
+            # estimate errs towards selling slightly more, never too little.
+            net = (1 - slippage) * (1 - fee_rate - rate * max(gain_per_euro(asset), 0.0))
+            if net <= 0:
+                continue
+            before = cash
+            sell(asset, min(deviation(asset) * equity, need / net))
+            need -= cash - before
+
+        # 4. The proceeds buy the assets below the hard band first, then the rest.
+        buy(underweight(under))
+        buy(underweight(targets))
+
+    for asset, notional in bought.items():
+        if notional < rule.min_order:
+            cash += notional * (1 + fee_rate)
+            continue
+        orders.append(_buy_order(asset, notional, prices[asset], fee_rate, slippage))
+    return orders, cash, total_tax, over + under
+
+
+def _allowance_used(
+    holdings: Holdings, tax_config: TaxConfig | None, as_of: datetime
+) -> float | None:
+    """Allowance of the year of ``as_of`` used before the plan's sales."""
+    if tax_config is None:
+        return None
+    if holdings.tax_year is not None and holdings.tax_year < as_of.year:
+        return 0.0
+    return min(holdings.allowance_used, tax_config.allowance)
+
+
+def _allowance_left(tax_config: TaxConfig | None, used: float | None) -> float | None:
+    if tax_config is None or used is None:
+        return None
+    return max(tax_config.allowance - used, 0.0)
 
 
 def _tax_account(
@@ -330,9 +589,10 @@ def _tax_account(
             )
             account.buy(asset, lot.quantity, lot.quantity * lot.unit_cost, bought)
     account.year = as_of.year
-    account.allowance_used = min(holdings.allowance_used, tax_config.allowance)
+    account.allowance_used = _allowance_used(holdings, tax_config, as_of)
     account.loss_pot = holdings.loss_pot
-    account.taxed_income = holdings.taxed_income
+    new_year = holdings.tax_year is not None and holdings.tax_year < as_of.year
+    account.taxed_income = 0.0 if new_year else holdings.taxed_income
     return account
 
 
@@ -340,8 +600,10 @@ def load_holdings_file(path: str | Path) -> Holdings:
     """Read holdings typed into a JSON file by hand.
 
     Format: ``{"cash": 0, "last_rebalance": "2025-12-15", "allowance_used":
-    0, "loss_pot": 0, "taxed_income": 0, "lots": {"SPY": [{"quantity": 10, "unit_cost": 450.0,
-    "bought": "2023-02-01"}]}}``; asset names are upper-cased.
+    0, "loss_pot": 0, "taxed_income": 0, "tax_year": 2026, "lots": {"SPY":
+    [{"quantity": 10, "unit_cost": 450.0, "bought": "2023-02-01"}]}}``; asset
+    names are upper-cased. ``tax_year`` (optional) is the year the allowance
+    and taxed income belong to; in a later year both count as 0.
     """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -372,6 +634,7 @@ def load_holdings_file(path: str | Path) -> Holdings:
             allowance_used=float(data.get("allowance_used", 0.0)),
             loss_pot=float(data.get("loss_pot", 0.0)),
             taxed_income=float(data.get("taxed_income", 0.0)),
+            tax_year=data.get("tax_year"),
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"Invalid holdings file {path}: {exc}") from exc

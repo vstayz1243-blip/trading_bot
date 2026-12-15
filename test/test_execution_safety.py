@@ -13,6 +13,23 @@ from execution.order_executor import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _confirmed_order_guard(monkeypatch, confirmed_order_guard):
+    """These tests cover the existing execution checks with a mocked client.
+
+    The additional go-live guards (kill switch, confirmation, daily limit)
+    are given a valid temporary setup here and are tested separately in
+    test/test_order_guards.py.
+    """
+    import execution.order_executor as order_executor
+
+    monkeypatch.setattr(
+        order_executor,
+        "_default_order_guard",
+        lambda: confirmed_order_guard,
+    )
+
+
 def make_decision(
     action: Action = Action.BUY,
     quantity: float = 2.0,
@@ -222,6 +239,7 @@ def test_buy_order_uses_positive_quantity(tmp_path):
     trading212.place_market_order.assert_called_once_with(
         ticker="AAPL_US_EQ",
         quantity=2.0,
+        reference_price=100.0,
     )
     executor._place_and_verify_stop.assert_called_once()
 
@@ -340,6 +358,7 @@ def test_buy_order_is_not_retried_when_position_is_not_visible(tmp_path):
     trading212.place_market_order.assert_called_once_with(
         ticker="AAPL_US_EQ",
         quantity=2.0,
+        reference_price=100.0,
     )
 
 def test_persistent_lock_blocks_orders_after_restart(tmp_path):
@@ -417,6 +436,7 @@ def test_market_order_timeout_persists_lock_and_prevents_retry(tmp_path):
     client.place_market_order.assert_called_once_with(
         ticker="AAPL_US_EQ",
         quantity=2.0,
+        reference_price=100.0,
     )
 
 

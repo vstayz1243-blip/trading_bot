@@ -600,7 +600,53 @@ Savings plan: `--contribution 500` adds a deposit to the cash; it buys the
 underweight assets in proportion to their shortfall even when the yearly
 rebalancing is not due. With `"invest_cash": true` in the rule (or
 `--invest-cash`) the cash already in the holdings file is invested the same
-way on every run. Both options exist for `rebalance` and `refresh`.
+way on every run. Both options exist for `rebalance` and `refresh`
+(`--deposit` is an alias of `--contribution`).
+
+Deposits in the daily bot: a `"deposit"` object in the portfolio file is a
+savings plan the bot assumes, `{"amount": 500, "every": "monthly", "day": 1}`
+on its first run on or after that day of each month, or
+`{"amount": 1000, "every": "once", "on": "2026-12-15"}` once.
+`main.py --once --deposit 250` adds a one-off deposit to that run (only with
+`--once`). The deposit is added to the plan's cash and buys the underweight
+assets even when the rebalancing is not due. With `"buys": "most_underweight"`
+in the rule the money fills the largest shortfall first (until it matches the
+next one, then both), instead of every shortfall in proportion; with
+`"min_order": 25` smaller orders are skipped and their cash stays. The UCITS
+template sets both but no deposit, because the amount is personal. Orders then
+pass the portfolio risk limits as usual. In the dry run nothing moves: the
+holdings stay read-only, and the journal's `"deposit"` block (`amount`,
+`scheduled`, `one_off`, `"assumed": true` and a note) marks the money as
+assumed. `report_dir/deposit-ledger.json` records each day a deposit was
+assumed and decides whether this month's deposit was already assumed; unlike
+the journals, which are named after the date of the prices, a day without new
+prices (an exchange holiday) cannot overwrite it. An unreadable ledger assumes
+no deposit. If the real deposit already shows up as cash in the
+holdings on that day (Trading 212 source with `invest_cash`), it is counted
+twice in that day's plan; pick a `day` before the money arrives.
+
+Tax-aware rebalancing (opt-in): `"hard_band": 0.05` in the rule of the
+portfolio file (the UCITS template sets it) changes what happens when the
+rebalancing is due. The cash and any deposit first buy the underweight
+assets; only an asset that still deviates more than the hard band afterwards
+causes a sale. An asset above it is sold back to its target; one below it is
+funded by selling the overweight assets with the lowest taxable gain per euro
+first (a loss first, then small gains). Lots cannot be picked: German brokers
+sell FIFO, so the ranking is per asset using the oldest lots. Without
+`hard_band` the plan is exactly the plain band rule. The hard band must be at
+least `band`; 5 points is a judgement call between the 3 and 10 points of the
+Stage 9 backtest (0.07 points p.a. apart), not an optimised value.
+
+Every sale shows its taxable gain (FIFO, after the partial exemption,
+`"exemption": 0.3` per equity fund, 0 by default) and its estimated tax; the
+plan and the dry-run journal show the total, the tax per order (scaled to the
+quantity left after the risk limits) and the allowance used before and left
+after the plan. The allowance (`"tax": {"allowance": 1000}`, 2000 for a joint
+account) used so far this year comes from `allowance_used` in the holdings
+file; with `"tax_year": 2026` there, a later year starts again at 0. It is
+not taken from the dry-run journals, because their orders were never
+executed: adding them up would count the same planned sale every day. Keep
+`allowance_used` in line with the broker's tax report by hand.
 
 Holdings from Trading 212 (read-only): with `"holdings_source": "trading212"`
 and a `"trading212": "IUSAd_EQ"` ticker for every asset, `main.py` reads the
@@ -616,6 +662,43 @@ job that runs `main.py --once` on weekdays at 22:30 (`--time HH:MM`),
 `--install` installs it for the current user and `--uninstall` removes it.
 The script refuses a checkout without the rebalancing bot, `portfolio.json`
 or `.venv`. Output goes to `reports/launchd-rebalance.log`.
+
+Network outages: if a run fails because the network is down (no WLAN,
+Trading 212 or Yahoo unreachable, an empty price download), the bot waits
+and tries again, by default twice after 15 minutes each (`--retries N`,
+`--retry-delay MINUTES`). Other errors, above all the DRY_RUN safety check,
+fail at once; DRY_RUN is checked again before every attempt. Every run
+writes `<report_dir>/run-status-<date>.json` (attempts, errors, journal,
+`orders_submitted: false`). After a final failure the bot shows a local macOS
+notification (`osascript`, nothing leaves the Mac; a no-op elsewhere) and
+`main.py --once` exits with code 1. `--notify-on-success` also notifies after a
+good run. The launchd job needs no change: the retries happen inside the one
+process it starts. If the Mac sleeps at 22:30, launchd starts the run when it
+wakes up; if it is switched off, that day's run is skipped.
+
+Missed runs: `main.py --check-health` reads the `run-status-<date>.json`
+files of the portfolio's report directory and nothing else (no network, no
+credentials, no bot run):
+
+```bash
+.venv/bin/python main.py --check-health --portfolio portfolio.json
+```
+
+It prints a short German summary (last successful run, weekdays of the last
+7 days without a succeeded run) and exits with code 1 if the run is
+overdue, otherwise 0; when overdue it also logs a WARNING and shows a local
+macOS notification. Rules (`backtesting/run_health.py`): every weekday is
+expected to have a run (holidays are not known, so they count as missed);
+today only counts once `--run-at` plus the retry window
+(`--retries` x `--retry-delay`) plus 15 minutes has passed, by default
+23:15; days before the first status file are not counted; an unreadable
+status file counts as not succeeded. Overdue means more than two expected
+runs have passed since the last success, or no status file shows a success
+at all. Each normal run does the same check before it starts (today
+excluded): missed weekdays are logged as a WARNING, and if the runs right
+before it were missed it shows one notification. The check never blocks or
+fails the run. The weekly `summary` lists the run-status outcomes and missed
+weekdays of its period when status files exist.
 
 ### Weekly summary (read-only)
 
@@ -760,12 +843,19 @@ python main.py --portfolio portfolio.json
 
 By default `main.py` starts the daily rebalancing bot (`bot/rebalance_bot.py`):
 on weekdays at `--run-at` (default 22:30 local time, after the Xetra close) it
-runs `refresh` for the portfolio file, cuts every planned order to the central
-`RISK_LIMITS` (`max_order_value`, `max_position_value`; cut orders are marked
-`LIMITED` or `BLOCKED`) and writes a dry-run journal
+runs `refresh` for the portfolio file, cuts every planned order to the
+portfolio limits `PORTFOLIO_RISK_LIMITS` (`config/risk_limits.py`: at most
+20 % of the depot value per order, capped at 2,500 EUR, and no buy above the
+target weight + 5 points of the depot value, capped at 5,000 EUR; with stale
+prices or an unusable depot value every order is `BLOCKED`; cut orders are
+marked `LIMITED` or `BLOCKED`, and the journal records the limits that
+applied) and writes a dry-run journal
 `<report_dir>/dry-run-<date>.json`. It refuses to run unless `DRY_RUN` is
 True, imports neither the broker client nor the order executor, reads no
-credentials and sends no order. `--once` runs it a single time now.
+credentials and sends no order. `--once` runs it a single time now; a run
+that fails on a network outage is retried (see the launchd notes above). The
+single-stock limits `RISK_LIMITS` (500 / 1,000 EUR) stay unchanged for the LLM
+mode, order sizing, the execution layer and `--live-risk-limits`.
 
 `python main.py --mode llm` starts the previous LLM-agent bot for one ticker
 (`--ticker`, default `AAPL_US_EQ`; `--interval`, default 300 seconds), also

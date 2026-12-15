@@ -207,10 +207,10 @@ def test_main_rereads_the_portfolio_file_for_every_holdings_load(tmp_path, monke
     captured = {}
 
     class FakeBot:
-        def __init__(self, portfolio_path, run_at, holdings_loader):
+        def __init__(self, portfolio_path, run_at, holdings_loader, **kwargs):
             captured["loader"] = holdings_loader
 
-        def run_once(self):
+        async def run_guarded(self):
             captured["loader"]()
             return tmp_path / "journal.json"
 

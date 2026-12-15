@@ -163,10 +163,12 @@ die Limits nach Strategie, statt die Einzelaktien-Limits des LLM-Modus
 mit anzuheben. Die Käufe sind zusätzlich schon durch das vorhandene Cash
 begrenzt (der Plan leiht nie), Verkäufe durch den Bestand.
 
-**Die Änderung ist nicht umgesetzt. Sie braucht Daniels ausdrückliche
-Freigabe**, ebenso die konkreten Werte (20 %, 5 pp, 2.500 €, 5.000 €).
+**Umgesetzt nach Daniels Freigabe vom 14.12.2026** („Ja, als eigener PR“),
+mit genau diesen Werten (20 %, 5 pp, 2.500 €, 5.000 €). Zusätzlich blockiert
+der Bot bei veralteten Kursen oder unbrauchbarem Depotwert jede Order, und
+das Journal hält die wirksamen Grenzen pro Order fest.
 
-## Diff, der für Option (c) nötig wäre (nur Text, nicht angewendet)
+## Diff, der für Option (c) nötig wäre (ursprünglicher Entwurf)
 
 ```diff
 --- a/config/risk_limits.py
