@@ -855,7 +855,17 @@ target weight + 5 points of the depot value, capped at 5,000 EUR; with stale
 prices or an unusable depot value every order is `BLOCKED`; cut orders are
 marked `LIMITED` or `BLOCKED`, and the journal records the limits that
 applied) and writes a dry-run journal
-`<report_dir>/dry-run-<date>.json`. It refuses to run unless `DRY_RUN` is
+`<report_dir>/dry-run-<date>.json`. Cash the plan meant to spend but the
+limits left over buys the underweight assets that had no planned order,
+largest shortfall first, up to their target value and within the same caps,
+`min_order` and costs; these orders follow the planned ones with
+`planned_quantity` 0 and the reason `added: cash left after limits`. A plan
+without a buy adds nothing. The journal holds `cash_after` (after the planned
+orders) and `cash_after_checked` (after the orders as checked, including fee
+and tax), both rounded to cents, and each order's `fee`. A run before 18:00
+Frankfurt time on the day of the last price (for example a manual `--once`
+during trading hours) may plan with today's unfinished bar: it logs a warning
+and sets `"provisional_prices": true`. It refuses to run unless `DRY_RUN` is
 True, imports neither the broker client nor the order executor, reads no
 credentials and sends no order. `--once` runs it a single time now; a run
 that fails on a network outage is retried (see the launchd notes above). The

@@ -9,7 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 from backtesting.rebalance import AssetRow, PlannedOrder, RebalancePlan, RebalanceRule
-from bot.rebalance_bot import RebalanceBot, apply_risk_limits, next_run
+from bot.rebalance_bot import (
+    RebalanceBot,
+    apply_risk_limits,
+    cash_after_limits,
+    next_run,
+    prices_provisional,
+)
 from bot.run_guard import NullNotifier
 from config.risk_limits import RiskLimits
 
@@ -403,10 +409,15 @@ def test_the_journal_records_the_limits_that_applied(tmp_path):
     assert limits["order_cap"] == pytest.approx(800.0)
     assert limits["position_caps"]["A"] == pytest.approx(2_200.0)
     assert limits["blocked"] is None
-    (row,) = journal["orders"]
+    row, added = journal["orders"]
     assert (row["status"], row["notional"]) == ("LIMITED", pytest.approx(800.0))
     assert row["order_cap"] == pytest.approx(800.0)
     assert row["position_cap"] == pytest.approx(2_200.0)
+    # The 1,200 the cap left over buy the underweight B, again up to the cap.
+    assert (added["asset"], added["status"], added["planned_notional"]) == ("B", "OK", 0.0)
+    assert added["notional"] == pytest.approx(800.0)
+    assert added["reason"] == "added: cash left after limits"
+    assert journal["cash_after_checked"] == pytest.approx(2_400.0)
 
 
 def test_the_bot_still_refuses_without_dry_run_with_portfolio_limits(tmp_path):
@@ -848,3 +859,138 @@ def test_deposit_arrived_picks_the_latest_earlier_journal(tmp_path):
     assert deposit_arrived(reports, date(2026, 12, 15), 900.0, 500.0) is True
     assert deposit_arrived(reports, date(2026, 12, 15), 899.0, 500.0) is False
     assert deposit_arrived(reports, date(2026, 12, 10), 900.0, 500.0) is False
+
+
+
+# Cash the limits leave over, the cash after the checked orders and
+# provisional prices.
+
+def test_cash_the_position_cap_leaves_goes_to_an_underweight_asset_without_order():
+    # As in the dry run of 17 December: the planned buys of C and D hit the
+    # position cap; E is underweight too but had no planned order.
+    plan = replace(
+        portfolio_plan(
+            12_000.0,
+            [order("BUY", "C", 500.0), order("BUY", "D", 500.0)],
+            {"A": 2_300.0, "B": 2_200.0, "C": 1_500.0, "D": 1_500.0, "E": 1_700.0, "F": 1_800.0},
+        ),
+        rule=RebalanceRule(min_order=25.0),
+    )
+    limits = RiskLimits(max_order_value=5_000.0, max_position_value=1_800.0)
+
+    checked = apply_risk_limits(plan, limits)
+
+    buy_c, buy_d, added = checked
+    assert buy_c.notional == buy_d.notional == pytest.approx(300.0)
+    # 400 left: E (300 short of its 2,000 target) has 100 room under the cap;
+    # F, also short, has none; A and B are above target.
+    assert (added.asset, added.status, added.planned_quantity) == ("E", "OK", 0.0)
+    assert added.notional == pytest.approx(100.0)
+    assert added.reason == "added: cash left after limits"
+    assert cash_after_limits(plan, checked) == pytest.approx(300.0)
+
+
+def test_added_buys_fill_the_largest_shortfall_first_up_to_target():
+    plan = replace(
+        portfolio_plan(
+            6_000.0,
+            [order("BUY", "A", 1_500.0)],
+            {"A": 0.0, "B": 1_000.0, "C": 1_300.0, "D": 1_500.0},
+            target=0.25,
+        ),
+        rule=RebalanceRule(min_order=25.0),
+    )
+    limits = RiskLimits(max_order_value=300.0, max_position_value=10_000.0)
+
+    buy_a, add_b, add_c = apply_risk_limits(plan, limits)
+
+    # 1,200 left: B is 500 short (cut to the 300 order cap), C 200 short;
+    # D is on target and gets nothing.
+    assert buy_a.notional == pytest.approx(300.0)
+    assert (add_b.asset, add_b.notional) == ("B", pytest.approx(300.0))
+    assert (add_c.asset, add_c.notional) == ("C", pytest.approx(200.0))
+
+
+def test_added_buys_pay_the_same_slippage_and_fee_as_the_planned_ones():
+    planned = PlannedOrder("BUY", "A", 1_000.0 / 10.1, 10.1, 1_000.0, 10.0, 0.0)
+    plan = replace(
+        portfolio_plan(4_000.0, [planned], {"A": 0.0, "B": 0.0}, target=0.5),
+        rule=RebalanceRule(min_order=25.0),
+    )
+    limits = RiskLimits(max_order_value=5_000.0, max_position_value=400.0)
+
+    buy_a, add_b = apply_risk_limits(plan, limits)
+
+    assert add_b.price == pytest.approx(10.1)
+    assert add_b.fee == pytest.approx(add_b.notional * 0.01)
+    assert add_b.notional <= 400.0
+    assert buy_a.notional + buy_a.fee + add_b.notional + add_b.fee <= 1_010.0 + 1e-9
+
+
+def test_nothing_is_added_without_a_planned_buy_or_when_blocked():
+    # A plan that keeps its cash (no buy) adds nothing.
+    keeps_cash = portfolio_plan(6_000.0, [], {"A": 0.0, "B": 3_000.0}, target=0.5)
+    assert apply_risk_limits(keeps_cash, LIMITS) == ()
+
+    # Stale prices block every order; nothing is added either.
+    stale = portfolio_plan(
+        6_000.0, [order("BUY", "A", 3_000.0)], {"A": 0.0, "B": 1_000.0}, target=0.5,
+        stale=True,
+    )
+    (blocked,) = apply_risk_limits(stale)
+    assert blocked.status == "BLOCKED"
+
+
+def test_leftover_below_min_order_adds_nothing():
+    plan = replace(
+        portfolio_plan(
+            2_000.0, [order("BUY", "A", 520.0)], {"A": 480.0, "B": 500.0}, target=0.5,
+        ),
+        rule=RebalanceRule(min_order=25.0),
+    )
+    # The cap leaves 20 of the planned 520: below min_order 25.
+    limits = RiskLimits(max_order_value=500.0, max_position_value=10_000.0)
+
+    (buy_a,) = apply_risk_limits(plan, limits)
+
+    assert buy_a.notional == pytest.approx(500.0)
+
+
+@pytest.mark.parametrize(
+    ("as_of", "now", "expected"),
+    [
+        # 13:58 in Frankfurt on the price date: unfinished bar.
+        (datetime(2026, 12, 17), datetime(2026, 12, 17, 12, 58, tzinfo=timezone.utc), True),
+        # 18:30 in Frankfurt: final.
+        (datetime(2026, 12, 17), datetime(2026, 12, 17, 17, 30, tzinfo=timezone.utc), False),
+        # Prices of yesterday are final whatever the time.
+        (datetime(2026, 12, 16), datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc), False),
+        # The regular 22:30 run.
+        (datetime(2026, 12, 17), datetime(2026, 12, 17, 21, 30, tzinfo=timezone.utc), False),
+    ],
+)
+def test_prices_of_today_are_provisional_before_the_close(as_of, now, expected):
+    assert prices_provisional(as_of, now) is expected
+
+
+def test_the_journal_flags_provisional_prices_and_the_checked_cash(tmp_path, caplog):
+    plan = replace(
+        plan_with([order("BUY", "A", 2_000.0)], values={"A": 0.0}, cash=2_000.0),
+        cash_after=2.2737367544323206e-13,
+    )
+    bot = RebalanceBot(
+        write_portfolio(tmp_path),
+        refresh=lambda portfolio: (tmp_path / "plan.json", plan),
+        limits=LIMITS,
+        # 13:00 in Frankfurt on the price date of the plan (9 December).
+        clock=lambda: datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc),
+    )
+
+    with caplog.at_level("WARNING"):
+        journal = json.loads(bot.run_once().read_text())
+
+    assert journal["provisional_prices"] is True
+    assert "vorläufig" in caplog.text
+    assert journal["cash_after"] == 0.0
+    assert journal["cash_after_checked"] == pytest.approx(1_500.0)
+    assert journal["orders"][0]["fee"] == 0.0

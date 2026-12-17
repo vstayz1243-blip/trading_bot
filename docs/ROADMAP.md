@@ -407,6 +407,15 @@ gleich gewichtet.
   gilt die Einzahlung als eingegangen und wird nicht zusätzlich angenommen
   (Journal `"arrived"`, Ledger `"arrived": true`). Das Tageslimit der
   Ausführungsschicht rechnet in EUR (Go-Live-Checkliste, Abschnitt 4).
+- [x] Nach dem Testlauf vom 17.12.2026: Geld, das die Limits von den
+  geplanten Käufen übrig lassen, kauft untergewichtete Titel ohne geplante
+  Order (größte Lücke zuerst, bis zum Ziel, innerhalb derselben Limits).
+  Das Journal zeigt zusätzlich `cash_after_checked` (Cash nach den
+  geprüften Orders), Beträge auf Cent gerundet, und markiert Kurse eines
+  Laufs vor 18:00 Uhr (Frankfurt) am Kurstag als vorläufig
+  (`"provisional_prices"`). Offen: Der feste Positions-Cap von 5.000 €
+  liegt ab etwa 30.000 € Depotwert unter dem Zielwert je Titel und bremst
+  dann jeden Kauf; Änderung nur mit Freigabe.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 
