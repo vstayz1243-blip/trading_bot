@@ -110,6 +110,10 @@ bleibt gesperrt.
   `fx_rate_to_eur`) gehängt – der Kurs nur, wenn das Konto in EUR geführt
   wird. Das Journal speichert EUR-Beträge (plus Originalbetrag, Währung und
   Kurs zur Nachvollziehbarkeit).
+- Pence (Londoner Börse): Trading 212 nennt die Einheit `GBX`, Yahoo `GBp`;
+  beides wird zu `GBX`. Der Kurs gilt je Penny: der GBP-Kurs geteilt durch
+  100 (Yahoo `EURGBP=X`). Vorher wurde `GBp` zu Pfund und für `GBX` ein
+  nicht existierendes Paar `EURGBX=X` abgefragt.
 - Unlesbares/ungültiges Journal, unbekanntes Ordervolumen, unbekannte
   Währung oder eine Nicht-EUR-Order ohne gültigen Wechselkurs → Order
   blockiert (fail closed).

@@ -15,6 +15,19 @@ YAHOO_TICKERS = {
     "AAPL_US_EQ": "AAPL",
 }
 
+# Prices quoted in a minor unit: (major currency, minor units per major unit).
+# London listings trade in pence: Trading 212 calls the unit "GBX", Yahoo
+# "GBp" (which a plain upper() would turn into pounds).
+MINOR_CURRENCIES = {"GBX": ("GBP", 100.0)}
+
+
+def normalize_currency(code: object) -> str:
+    """Upper-case currency code; pence ("GBp", "GBX") become "GBX"."""
+    text = str(code).strip()
+    if text == "GBp" or text.upper() == "GBX":
+        return "GBX"
+    return text.upper()
+
 
 class MarketDataService:
     def __init__(self, trading212):
@@ -34,7 +47,7 @@ class MarketDataService:
             currency = instrument.get("currencyCode")
 
             if ticker and currency:
-                currencies[ticker] = currency.upper()
+                currencies[ticker] = normalize_currency(currency)
 
         self._instrument_currencies = currencies
         return currencies
@@ -51,9 +64,17 @@ class MarketDataService:
         Beispiel:
         USD -> EUR: EURUSD=X liefert USD pro EUR.
         Der Kurs wird deshalb invertiert.
+
+        Für eine Untereinheit (GBX, Pence) gilt der Kurs je Untereinheit:
+        der Kurs der Hauptwährung (GBP) geteilt durch 100.
         """
-        source = source_currency.upper()
-        target = account_currency.upper()
+        source = normalize_currency(source_currency)
+        target = normalize_currency(account_currency)
+
+        if source in MINOR_CURRENCIES:
+            major, units = MINOR_CURRENCIES[source]
+            major_rate = self._get_fx_rate_to_account(major, target)
+            return None if major_rate is None else major_rate / units
 
         if source == target:
             return 1.0
@@ -200,11 +221,11 @@ class MarketDataService:
                 "UNKNOWN",
             )
 
-            currency = (
+            currency = normalize_currency(
                 instrument.get("currencyCode")
                 or instrument_currencies.get(position_ticker)
                 or "UNKNOWN"
-            ).upper()
+            )
 
             quantity = float(item.get("quantity", 0) or 0)
             average_price = float(
@@ -248,7 +269,7 @@ class MarketDataService:
         fx_rates_to_account = {}
 
         for position in normalized_positions:
-            currency = position.currency.upper()
+            currency = normalize_currency(position.currency)
 
             if currency == "UNKNOWN":
                 continue
@@ -275,19 +296,19 @@ class MarketDataService:
         )
 
         # Währung des Instruments bestimmen.
-        target_currency = (
+        target_currency = normalize_currency(
             instrument_currencies.get(ticker)
             or "UNKNOWN"
-        ).upper()
+        )
 
         if target_currency == "UNKNOWN":
             try:
                 yahoo_currency = stock.info.get("currency")
 
                 if yahoo_currency:
-                    target_currency = str(
+                    target_currency = normalize_currency(
                         yahoo_currency
-                    ).upper()
+                    )
 
             except Exception:
                 logger.warning(
