@@ -20,16 +20,26 @@ Guards, in order:
 1. Kill switch: the file ``SETTINGS.kill_switch_path`` (default
    ``STOP_TRADING`` in the repository root) exists, or the environment
    variable ``TRADING_BOT_STOP`` is set to anything other than ``""``/``0``.
+   It blocks every write request except a protective stop-loss (a stop
+   order with a negative, i.e. selling, quantity; see
+   ``KILL_SWITCH_EXEMPT_KINDS``), so a position bought just before the
+   switch was set can still be protected. Cancellations stay blocked: the
+   executor cancels the protective stop right before a market sell, and a
+   cancel let through while that sell is blocked would leave the position
+   unprotected.
 2. Go-live confirmation: ``execution.live_confirmation`` must find a valid
-   confirmation for the account mode and the current limits.
+   confirmation for the account mode and the current limits. It applies to
+   every kind, the stop-loss included.
 3. Daily notional limit: market/limit orders of one calendar day (local
-   time) may not exceed ``SETTINGS.daily_notional_limit`` in total, in the
-   account currency (EUR). Each notional (quantity x reference price in the
-   instrument's currency) is converted first: EUR as is, GBX (pence) via
-   GBP, every other currency only with an explicitly injected ``fx_rate``.
-   An unknown currency or a missing rate blocks the order. Orders are
-   tracked in one journal file per day; an order is reserved before the
-   broker call, so an order with unclear outcome still counts.
+   time) may not exceed ``SETTINGS.daily_notional_limit`` in total. The
+   limit is in the account currency ``ACCOUNT_CURRENCY`` (EUR): the caller
+   passes the notional in the instrument's currency together with that
+   currency and the FX rate to EUR (EUR per unit of that currency, the
+   ``fx_rate_to_account`` of the market data). An order in EUR needs no
+   rate; an order with an unknown currency, or in another currency without
+   a valid rate, is blocked (fail closed). Orders are tracked in EUR in one
+   journal file per day; an order is reserved before the broker call, so an
+   order with unclear outcome still counts.
    Protective stop-loss sells and cancellations do not consume the budget
    (they reduce exposure; blocking them could leave a position unprotected),
    but they still require a readable journal.
@@ -60,13 +70,17 @@ logger = logging.getLogger(__name__)
 KILL_SWITCH_ENV = "TRADING_BOT_STOP"
 DEMO_BASE_URL = "https://demo.trading212.com/api/v0"
 
+# The daily notional limit is kept in this currency.
+ACCOUNT_CURRENCY = "EUR"
+
 # Kinds that reduce exposure and therefore do not consume the daily budget.
 BUDGET_EXEMPT_KINDS = frozenset({"stop_loss", "cancel"})
 ORDER_KINDS = frozenset({"market_buy", "market_sell", "order"}) | BUDGET_EXEMPT_KINDS
 
-ACCOUNT_CURRENCY = "EUR"
-# Minor units quoted by Trading 212: (major currency, units per major unit).
-MINOR_CURRENCIES = {"GBX": ("GBP", 100.0)}
+# Kinds the kill switch lets through. Only the protective stop-loss: a
+# cancel may remove exactly that protection (the executor cancels the stop
+# before a market sell), so it stays blocked.
+KILL_SWITCH_EXEMPT_KINDS = frozenset({"stop_loss"})
 
 
 class OrderGuardError(RuntimeError):
@@ -141,10 +155,6 @@ class OrderGuard:
         default_factory=lambda: (lambda: datetime.now().astimezone().date())
     )
     limits_snapshot: Callable[[], dict[str, float]] | None = None
-    account_currency: str = ACCOUNT_CURRENCY
-    # Account-currency units per one unit of a foreign currency, or None if
-    # unknown. Without it only orders in the account currency pass.
-    fx_rate: Callable[[str], float | None] | None = None
 
     def __post_init__(self) -> None:
         self.kill_switch_path = Path(self.kill_switch_path)
@@ -159,9 +169,6 @@ class OrderGuard:
         ):
             raise ValueError("daily_notional_limit must be positive and finite.")
         self.daily_notional_limit = float(limit)
-        if not isinstance(self.account_currency, str) or not self.account_currency.strip():
-            raise ValueError("account_currency must be a currency code.")
-        self.account_currency = self.account_currency.strip().upper()
 
     @classmethod
     def from_settings(cls, settings: Any = SETTINGS) -> "OrderGuard":
@@ -186,10 +193,14 @@ class OrderGuard:
         account_mode: str,
         reserve: bool,
         currency: str | None = None,
+        fx_rate_to_eur: float | None = None,
     ) -> None:
         if kind not in ORDER_KINDS:
             raise OrderGuardError(f"Unbekannte Orderart: {kind!r}.")
-        self.check_kill_switch()
+        if kind not in KILL_SWITCH_EXEMPT_KINDS:
+            self.check_kill_switch()
+        else:
+            self._log_kill_switch_exemption(ticker)
         self.check_confirmation(account_mode)
         self.check_daily_notional(
             kind=kind,
@@ -198,6 +209,7 @@ class OrderGuard:
             notional=notional,
             reserve=reserve,
             currency=currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
 
     # ------------------------------------------------------------------
@@ -210,12 +222,27 @@ class OrderGuard:
             return True
         return _path_exists(self.kill_switch_path)
 
+    def _log_kill_switch_exemption(self, ticker: str | None) -> None:
+        """Only log; a protective stop-loss is never blocked here, not even
+        when the kill-switch state itself cannot be read."""
+        try:
+            active = self.kill_switch_active()
+        except Exception:
+            active = True
+        if active:
+            logger.warning(
+                "Kill-Switch aktiv (oder nicht lesbar); schützender "
+                "Stop-Loss für %s wird trotzdem zugelassen.",
+                ticker,
+            )
+
     def check_kill_switch(self) -> None:
         if self.kill_switch_active():
             raise OrderGuardError(
                 "Kill-Switch aktiv (Datei "
                 f"{self.kill_switch_path.name} oder {self.kill_switch_env}). "
-                "Alle Orders sind gesperrt."
+                "Alle Orders außer schützenden Stop-Loss-Verkäufen sind "
+                "gesperrt."
             )
 
     # ------------------------------------------------------------------
@@ -284,58 +311,22 @@ class OrderGuard:
             os.fsync(file.fileno())
         os.replace(temporary, path)
 
-    def to_account_currency(self, notional: float, currency: Any) -> float:
-        """``notional`` in ``currency`` converted to the account currency.
-
-        Raises ``OrderGuardError`` if the currency is unknown or no valid
-        exchange rate is available (fail closed).
-        """
-        if not isinstance(currency, str) or not currency.strip():
-            raise OrderGuardError(
-                "Währung des Instruments unbekannt; das Tageslimit in "
-                f"{self.account_currency} kann nicht geprüft werden. Order gesperrt."
-            )
-        code = currency.strip().upper()
-        if code in MINOR_CURRENCIES:
-            code, units = MINOR_CURRENCIES[code]
-            notional = notional / units
-        if code == self.account_currency:
-            return float(notional)
-
-        rate = self.fx_rate(code) if self.fx_rate is not None else None
-        if (
-            isinstance(rate, bool)
-            or not isinstance(rate, (int, float))
-            or not math.isfinite(rate)
-            or rate <= 0
-        ):
-            raise OrderGuardError(
-                f"Kein gültiger Wechselkurs {code}/{self.account_currency}; "
-                "das Tageslimit kann nicht geprüft werden. Order gesperrt."
-            )
-        return float(notional) * float(rate)
-
     def used_notional(self, day: date | None = None) -> float:
         day = day or self.today()
         return float(self._read_journal(day)["total_notional"])
 
-    def check_daily_notional(
-        self,
-        *,
-        kind: str,
-        ticker: str | None,
-        quantity: float | None,
-        notional: float | None,
-        reserve: bool,
-        currency: str | None = None,
-    ) -> None:
-        day = self.today()
+    @staticmethod
+    def notional_in_account_currency(
+        notional: Any,
+        currency: Any,
+        fx_rate_to_eur: Any,
+    ) -> float:
+        """Convert ``notional`` (in ``currency``) to EUR or raise.
 
-        if kind in BUDGET_EXEMPT_KINDS:
-            # Still fail closed when the journal cannot be read.
-            self._read_journal(day)
-            return
-
+        ``fx_rate_to_eur`` is EUR per unit of ``currency``. EUR needs no
+        rate; any other currency without a positive finite rate, and an
+        unknown currency, block the order instead of guessing.
+        """
         if (
             isinstance(notional, bool)
             or not isinstance(notional, (int, float))
@@ -346,12 +337,55 @@ class OrderGuard:
                 "Ordervolumen unbekannt oder ungültig; das Tageslimit kann "
                 "nicht geprüft werden. Order gesperrt."
             )
-        original_notional = float(notional)
-        notional = self.to_account_currency(original_notional, currency)
-        if not math.isfinite(notional) or notional <= 0:
+
+        code = currency.strip().upper() if isinstance(currency, str) else ""
+        if len(code) != 3 or not code.isalpha():
             raise OrderGuardError(
-                "Ordervolumen nach Umrechnung ungültig. Order gesperrt."
+                "Währung des Ordervolumens unbekannt; das Tageslimit in "
+                f"{ACCOUNT_CURRENCY} kann nicht geprüft werden. Order gesperrt."
             )
+        if code == ACCOUNT_CURRENCY:
+            return float(notional)
+
+        if (
+            isinstance(fx_rate_to_eur, bool)
+            or not isinstance(fx_rate_to_eur, (int, float))
+            or not math.isfinite(fx_rate_to_eur)
+            or fx_rate_to_eur <= 0
+        ):
+            raise OrderGuardError(
+                f"Kein gültiger Wechselkurs {code}->{ACCOUNT_CURRENCY}; das "
+                "Tageslimit kann nicht geprüft werden. Order gesperrt."
+            )
+        converted = float(notional) * float(fx_rate_to_eur)
+        if not math.isfinite(converted) or converted <= 0:
+            raise OrderGuardError(
+                "Umgerechnetes Ordervolumen ist ungültig. Order gesperrt."
+            )
+        return converted
+
+    def check_daily_notional(
+        self,
+        *,
+        kind: str,
+        ticker: str | None,
+        quantity: float | None,
+        notional: float | None,
+        reserve: bool,
+        currency: str | None = None,
+        fx_rate_to_eur: float | None = None,
+    ) -> None:
+        day = self.today()
+
+        if kind in BUDGET_EXEMPT_KINDS:
+            # Still fail closed when the journal cannot be read.
+            self._read_journal(day)
+            return
+
+        original_notional = notional
+        notional = self.notional_in_account_currency(
+            notional, currency, fx_rate_to_eur
+        )
 
         if not reserve:
             self._ensure_within_limit(self.used_notional(day), notional)
@@ -372,9 +406,14 @@ class OrderGuard:
                         "ticker": ticker,
                         "quantity": quantity,
                         "notional": notional,
-                        "currency": self.account_currency,
-                        "instrument_notional": original_notional,
+                        "currency": ACCOUNT_CURRENCY,
+                        "instrument_notional": float(original_notional),
                         "instrument_currency": str(currency).strip().upper(),
+                        "fx_rate_to_eur": (
+                            None
+                            if str(currency).strip().upper() == ACCOUNT_CURRENCY
+                            else float(fx_rate_to_eur)
+                        ),
                     }
                 )
                 journal["total_notional"] = used + notional
@@ -383,9 +422,8 @@ class OrderGuard:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
         logger.warning(
-            "Tagesvolumen reserviert: %.2f %s (gesamt heute %.2f von %.2f).",
+            "Tagesvolumen reserviert: %.2f EUR (gesamt heute %.2f von %.2f EUR).",
             notional,
-            self.account_currency,
             used + notional,
             self.daily_notional_limit,
         )
@@ -394,8 +432,9 @@ class OrderGuard:
         if used + notional > self.daily_notional_limit + 1e-9:
             raise OrderGuardError(
                 "Tageslimit für das Ordervolumen überschritten: "
-                f"bereits {used:.2f}, Order {notional:.2f}, "
-                f"Limit {self.daily_notional_limit:.2f} {self.account_currency}."
+                f"bereits {used:.2f} {ACCOUNT_CURRENCY}, Order {notional:.2f} "
+                f"{ACCOUNT_CURRENCY}, Limit {self.daily_notional_limit:.2f} "
+                f"{ACCOUNT_CURRENCY}."
             )
 
 
@@ -409,12 +448,14 @@ def guard_order_submission(
     account_mode: str,
     reserve: bool,
     currency: str | None = None,
+    fx_rate_to_eur: float | None = None,
 ) -> None:
     """Run every additional guard; raise ``OrderGuardError`` to block.
 
     Must be called immediately before every broker write request. A missing
     guard or any unexpected error inside a check blocks the order.
-    ``currency`` is the currency of ``notional`` (the instrument's).
+    ``notional`` is in ``currency``; ``fx_rate_to_eur`` (EUR per unit of
+    ``currency``) is required unless ``currency`` is EUR.
     """
     try:
         if guard is None:
@@ -427,6 +468,7 @@ def guard_order_submission(
             account_mode=account_mode,
             reserve=reserve,
             currency=currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
     except OrderGuardError as exc:
         logger.error("ORDER BLOCKIERT (%s): %s", kind, exc)

@@ -42,7 +42,8 @@ Prüfung entsteht.
 
 ## 2. Kill-Switch
 
-Sofortiger Stopp aller Order-Requests (Kauf, Verkauf, Stop-Loss, Storno):
+Sofortiger Stopp aller risikoerhöhenden Order-Requests (Kauf, Verkauf,
+sonstige Orders, Storno); nur schützende Stop-Loss-Verkäufe bleiben möglich:
 
 ```bash
 # Variante A: Datei im Repository-Root anlegen
@@ -59,8 +60,14 @@ export TRADING_BOT_STOP=1
   Leserechte), wird die Order blockiert (fail closed).
 - Lesende Abfragen (Positionen, offene Orders) bleiben möglich, damit ein
   manueller Abgleich weiterhin funktioniert.
-- Achtung: Auch ein Stop-Loss nach einem Kauf wird blockiert. Wird der
-  Kill-Switch mitten in einer Ausführung aktiv, bleibt die persistente
+- Ausnahme: Ein schützender Stop-Loss (Stop-Order mit negativer, also
+  verkaufender Menge) wird trotz Kill-Switch gesendet, damit eine Position,
+  die kurz vor dem Aktivieren gekauft wurde, nicht ungeschützt bleibt.
+  Go-Live-Bestätigung und lesbares Tagesjournal bleiben auch dafür Pflicht.
+- Stornierungen bleiben gesperrt: Der Executor storniert vor einem
+  Market-Sell den bestehenden Stop-Loss. Würde die Stornierung durchgelassen
+  und der anschließende Verkauf blockiert, wäre die Position ungeschützt.
+  Wird der Kill-Switch mitten in einem Verkauf aktiv, bleibt die persistente
   Ausführungssperre bestehen und die Position muss manuell geprüft werden.
 - Aufheben: `rm STOP_TRADING` bzw. `unset TRADING_BOT_STOP` – erst nach
   geklärter Ursache.
@@ -89,22 +96,23 @@ bleibt gesperrt.
 ## 4. Tageslimit für das Ordervolumen
 
 - Standard: 1.000 € pro Kalendertag (lokale Zeit), konfigurierbar über
-  `SETTINGS.daily_notional_limit`.
+  `SETTINGS.daily_notional_limit`. Das Limit gilt in Kontowährung **EUR**.
 - Journal: eine Datei pro Tag unter `data/daily_notional/YYYY-MM-DD.json`
   (git-ignoriert). Das Volumen wird **vor** dem Broker-Aufruf reserviert,
   eine Order mit unklarem Ausgang zählt also mit.
 - Zählt Markt-Käufe und -Verkäufe. Schützende Stop-Loss-Verkäufe und
   Stornierungen verbrauchen kein Budget, verlangen aber ein lesbares Journal.
-- Unlesbares/ungültiges Journal oder unbekanntes Ordervolumen → Order
+- Volumen = Menge × Entscheidungskurs (Instrumentenwährung) × Wechselkurs
+  nach EUR. Währung und Kurs stammen aus den Marktdaten
+  (`MarketData.currency`, `MarketData.fx_rate_to_account`, ermittelt in
+  `services/market_data.py` über Yahoo `EUR<Währung>=X`) und werden von
+  `OrderSizingService` an die `TradingDecision` (`price_currency`,
+  `fx_rate_to_eur`) gehängt – der Kurs nur, wenn das Konto in EUR geführt
+  wird. Das Journal speichert EUR-Beträge (plus Originalbetrag, Währung und
+  Kurs zur Nachvollziehbarkeit).
+- Unlesbares/ungültiges Journal, unbekanntes Ordervolumen, unbekannte
+  Währung oder eine Nicht-EUR-Order ohne gültigen Wechselkurs → Order
   blockiert (fail closed).
-- Das Volumen (Menge × Entscheidungskurs in Instrumentenwährung) wird vor
-  der Prüfung in **EUR** umgerechnet (seit 2026-12-17). Die Währung kommt aus
-  der Trading-212-Instrumentenliste (`currencyCode`). EUR zählt unverändert,
-  GBX (Pence) wird über GBP gerechnet. Jede andere Währung braucht einen
-  ausdrücklich übergebenen Wechselkurs (`OrderGuard.fx_rate`); einen
-  Standard-Kursgeber gibt es bewusst nicht. Unbekannte Währung oder kein
-  gültiger Kurs → Order blockiert (fail closed). Das Journal hält je Order
-  den EUR-Betrag sowie Betrag und Währung des Instruments fest.
 
 ## 5. Bedingungen, bevor `DRY_RUN` überhaupt erwogen wird
 
@@ -116,9 +124,8 @@ Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
       stimmen plausibel überein.
 - [ ] Komplette Testsuite grün: `.venv/bin/python -m pytest -q`.
 - [x] Ordervolumen des Tageslimits in EUR (inkl. Wechselkurs) statt in
-      Instrumentenwährung berechnet. Offen bleibt eine bewusst gewählte
-      Kursquelle, falls Nicht-EUR-Instrumente gehandelt werden sollen;
-      ohne sie sind diese Orders gesperrt.
+      Instrumentenwährung berechnet. Offen: Der Kurs ist ein Tages-Schluss-
+      kurs von Yahoo (kein Echtzeitkurs).
 - [ ] Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`, Portfolio-Limits,
       Tageslimit) bewusst festgelegt und schriftlich begründet.
 - [ ] Kill-Switch manuell getestet (Datei und Umgebungsvariable) – Order

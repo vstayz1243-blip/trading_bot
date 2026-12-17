@@ -159,8 +159,10 @@ class OrderExecutor:
         self._ensure_not_blocked()
 
         reference_price = decision.current_price
-        # Währung des Referenzkurses; ohne sie blockiert das Tageslimit.
-        currency = self._instrument_currency(ticker)
+        # Währung des Referenzkurses und Kurs nach EUR; das Tageslimit des
+        # Order-Guards gilt in EUR und blockiert ohne gültige Umrechnung.
+        price_currency = getattr(decision, "price_currency", None)
+        fx_rate_to_eur = getattr(decision, "fx_rate_to_eur", None)
 
         # Frühe Prüfung der zusätzlichen Sperren, bevor eine persistente
         # Ausführungssperre gesetzt wird. Die verbindliche Prüfung erfolgt
@@ -170,13 +172,26 @@ class OrderExecutor:
             ticker=ticker,
             quantity=quantity,
             notional=self._notional(quantity, reference_price),
-            currency=currency,
+            currency=price_currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
 
         if decision.action == Action.BUY:
-            result = self._execute_buy(ticker, quantity, reference_price, currency)
+            result = self._execute_buy(
+                ticker,
+                quantity,
+                reference_price,
+                price_currency=price_currency,
+                fx_rate_to_eur=fx_rate_to_eur,
+            )
         else:
-            result = self._execute_sell(ticker, quantity, reference_price, currency)
+            result = self._execute_sell(
+                ticker,
+                quantity,
+                reference_price,
+                price_currency=price_currency,
+                fx_rate_to_eur=fx_rate_to_eur,
+            )
 
         # Die Sperre wird nur aufgehoben, wenn die komplette Ausführung
         # inklusive der erforderlichen Positions-/Stop-Prüfungen erfolgreich war.
@@ -434,7 +449,8 @@ class OrderExecutor:
         """Ordervolumen aus Menge und Referenzkurs; None, wenn unbekannt.
 
         Der Referenzkurs ist der Kurs der Entscheidung in Instrumenten-
-        währung. Ein unbekannter Kurs blockiert die Order im Order-Guard.
+        währung; die Umrechnung nach EUR übernimmt der Order-Guard. Ein
+        unbekannter Kurs blockiert die Order im Order-Guard.
         """
         if (
             isinstance(reference_price, bool)
@@ -453,6 +469,7 @@ class OrderExecutor:
         quantity: float,
         notional: float | None,
         currency: str | None = None,
+        fx_rate_to_eur: float | None = None,
     ) -> None:
         """Kill-Switch, Go-Live-Bestätigung und Tageslimit prüfen.
 
@@ -471,37 +488,8 @@ class OrderExecutor:
             ),
             reserve=False,
             currency=currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
-
-    def _instrument_currency(self, ticker: str) -> str | None:
-        """Währung des Instruments laut Trading-212-Instrumentenliste.
-
-        None, wenn sie nicht eindeutig bestimmbar ist; der Order-Guard
-        blockiert die Order dann (Tageslimit in EUR, fail closed).
-        """
-        try:
-            instruments = self.trading212.get_instruments()
-            matches = [
-                item
-                for item in instruments
-                if isinstance(item, dict) and item.get("ticker") == ticker
-            ]
-        except Exception as exc:  # noqa: BLE001 - fail closed im Guard
-            logger.error(
-                "Instrumentenliste nicht lesbar (%s); Order wird blockiert.",
-                type(exc).__name__,
-            )
-            return None
-        codes = {
-            str(item["currencyCode"]).strip().upper()
-            for item in matches
-            if isinstance(item.get("currencyCode"), str)
-            and item["currencyCode"].strip()
-        }
-        if len(codes) != 1:
-            logger.error("Währung für %s nicht eindeutig: %s", ticker, sorted(codes))
-            return None
-        return codes.pop()
 
     def _require_demo_execution(self) -> None:
         base_url = getattr(self.trading212, "base_url", None)
@@ -889,7 +877,9 @@ class OrderExecutor:
         ticker: str,
         quantity: float,
         reference_price: float | None = None,
-        currency: str | None = None,
+        *,
+        price_currency: str | None = None,
+        fx_rate_to_eur: float | None = None,
     ) -> dict[str, Any]:
         positions = self._get_positions()
         existing_position = self._find_position(ticker, positions)
@@ -934,7 +924,8 @@ class OrderExecutor:
             ticker=ticker,
             quantity=quantity,
             notional=self._notional(quantity, reference_price),
-            currency=currency,
+            currency=price_currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
 
         # Exceptions bleiben absichtlich unhandled: die persistente Sperre
@@ -943,7 +934,8 @@ class OrderExecutor:
             ticker=ticker,
             quantity=quantity,
             reference_price=reference_price,
-            currency=currency,
+            price_currency=price_currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
 
         if not isinstance(order, dict):
@@ -994,7 +986,9 @@ class OrderExecutor:
         ticker: str,
         quantity: float,
         reference_price: float | None = None,
-        currency: str | None = None,
+        *,
+        price_currency: str | None = None,
+        fx_rate_to_eur: float | None = None,
     ) -> dict[str, Any]:
         positions = self._get_positions()
         position = self._find_position(ticker, positions)
@@ -1119,14 +1113,16 @@ class OrderExecutor:
             ticker=ticker,
             quantity=-quantity,
             notional=self._notional(quantity, reference_price),
-            currency=currency,
+            currency=price_currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
 
         order = self.trading212.place_market_order(
             ticker=ticker,
             quantity=-quantity,
             reference_price=reference_price,
-            currency=currency,
+            price_currency=price_currency,
+            fx_rate_to_eur=fx_rate_to_eur,
         )
 
         if not isinstance(order, dict):

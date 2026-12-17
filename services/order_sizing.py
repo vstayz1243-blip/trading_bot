@@ -180,4 +180,30 @@ class OrderSizingService:
         if not approved:
             return None, validation_message
 
-        return replace(decision, quantity=quantity), validation_message
+        # Currency and EUR rate travel with the order so the order guard can
+        # check the daily notional limit in EUR. The rate is only a EUR rate
+        # when the account itself is in EUR; otherwise it stays unknown and
+        # the guard blocks any non-EUR order.
+        price_currency = getattr(market_data, "currency", None)
+        price_currency = (
+            price_currency.strip().upper()
+            if isinstance(price_currency, str) and price_currency.strip()
+            else None
+        )
+        account_currency = getattr(market_data, "account_currency", None)
+        fx_rate_to_eur = (
+            float(fx_rate)
+            if isinstance(account_currency, str)
+            and account_currency.strip().upper() == "EUR"
+            else None
+        )
+
+        return (
+            replace(
+                decision,
+                quantity=quantity,
+                price_currency=price_currency,
+                fx_rate_to_eur=fx_rate_to_eur,
+            ),
+            validation_message,
+        )
