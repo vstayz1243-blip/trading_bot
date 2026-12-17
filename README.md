@@ -612,7 +612,8 @@ on its first run on or after that day of each month, or
 assets even when the rebalancing is not due. With `"buys": "most_underweight"`
 in the rule the money fills the largest shortfall first (until it matches the
 next one, then both), instead of every shortfall in proportion; with
-`"min_order": 25` smaller orders are skipped and their cash stays. The UCITS
+`"min_order": 25` smaller orders are skipped and their cash stays; an order
+that the risk limits cut below `min_order` is blocked the same way. The UCITS
 template sets both but no deposit, because the amount is personal. Orders then
 pass the portfolio risk limits as usual. In the dry run nothing moves: the
 holdings stay read-only, and the journal's `"deposit"` block (`amount`,
@@ -621,9 +622,13 @@ assumed. `report_dir/deposit-ledger.json` records each day a deposit was
 assumed and decides whether this month's deposit was already assumed; unlike
 the journals, which are named after the date of the prices, a day without new
 prices (an exchange holiday) cannot overwrite it. An unreadable ledger assumes
-no deposit. If the real deposit already shows up as cash in the
-holdings on that day (Trading 212 source with `invest_cash`), it is counted
-twice in that day's plan; pick a `day` before the money arrives.
+no deposit. Before assuming the scheduled deposit the bot compares the
+holdings' cash with the cash of the latest journal from an earlier day: if it
+rose by at least the deposit, the real money has arrived and is not assumed
+again (`"arrived"` in the journal's deposit block, `"arrived": true` in the
+ledger, which still counts it as this month's deposit). Without an earlier
+journal it is assumed as before. Another inflow of that size (a manual sale)
+also counts as arrived; the plan then spends only the cash that is there.
 
 Tax-aware rebalancing (opt-in): `"hard_band": 0.05` in the rule of the
 portfolio file (the UCITS template sets it) changes what happens when the

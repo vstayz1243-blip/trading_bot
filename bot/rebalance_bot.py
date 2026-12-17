@@ -51,7 +51,7 @@ from typing import Any
 
 from backtesting.cli import run_refresh
 from backtesting.portfolio_file import PortfolioFile, load_portfolio_file
-from backtesting.rebalance import RebalancePlan
+from backtesting.rebalance import Holdings, RebalancePlan, load_holdings_file
 from backtesting.run_health import check_run_health
 from config.risk_limits import (
     PORTFOLIO_RISK_LIMITS,
@@ -180,7 +180,9 @@ def apply_risk_limits(
 
     Sales come first. When a sale is cut, it frees less cash than the plan
     assumed, so the buys are then scaled down to the cash that the cut
-    sales (plus the cash and deposit of the plan) actually provide.
+    sales (plus the cash and deposit of the plan) actually provide. An order
+    the limits cut below the rule's ``min_order`` is blocked, like the plan
+    skips such orders.
     """
     values = {row.asset: row.value for row in plan.rows}
     effective = effective_limits(plan, limits)
@@ -193,10 +195,17 @@ def apply_risk_limits(
         quantity = math.floor(notional / price / step + 1e-9) * step
         return round(quantity, limits.quantity_precision)
 
+    min_order = plan.rule.min_order
+
     def checked_order(order, quantity, reasons, position_cap=None) -> CheckedOrder:
         if effective.blocked:
             quantity, reasons = 0.0, [f"blocked: {effective.blocked}"]
         quantity = min(quantity, floor_quantity(order.notional, order.price) or quantity)
+        if reasons and 0 < quantity * order.price < min_order:
+            # The plan skips orders below min_order; an order the limits cut
+            # below it is skipped the same way (its cash stays).
+            quantity = 0.0
+            reasons = reasons + [f"below min_order {min_order:g} after limits"]
         share = quantity / order.quantity if order.quantity > 0 else 0.0
         if quantity <= 0:
             status = "BLOCKED"
@@ -324,6 +333,34 @@ def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
     return float(deposit.amount)
 
 
+def deposit_arrived(report_dir: Path, today: date, cash: float, amount: float) -> bool:
+    """Whether the holdings' ``cash`` already contains a deposit of ``amount``.
+
+    Compares ``cash`` with the cash of the latest dry-run journal written
+    on an earlier day. In the dry run no order moves money, so a rise of at
+    least ``amount`` means the real deposit has arrived; assuming it as well
+    would count it twice. Without such a journal nothing is detected. Other
+    inflows (a manual sale) can also trigger it; the plan then assumes
+    no deposit, which never spends money that is not there.
+    """
+    latest: tuple[float, float] | None = None
+    for path in Path(report_dir).glob(f"{JOURNAL_PREFIX}*.json"):
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+            ran_at = datetime.fromisoformat(journal["generated_at"])
+            previous = float(journal["cash"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if ran_at.date() >= today or not math.isfinite(previous):
+            continue
+        stamp = ran_at.timestamp()
+        if latest is None or stamp > latest[0]:
+            latest = (stamp, previous)
+    if latest is None:
+        return False
+    return cash - latest[1] >= amount - 0.005
+
+
 def _read_deposit_ledger(report_dir: Path) -> list[dict[str, Any]]:
     """Entries of the deposit ledger; [] if there is none.
 
@@ -346,12 +383,19 @@ def _read_deposit_ledger(report_dir: Path) -> list[dict[str, Any]]:
 
 
 def record_deposit(
-    report_dir: Path, day: date, every: str, on: str | None, amount: float
+    report_dir: Path,
+    day: date,
+    every: str,
+    on: str | None,
+    amount: float,
+    arrived: bool = False,
 ) -> Path:
     """Note in the ledger that the run of ``day`` assumed this deposit.
 
-    A second run on the same day replaces that day's entry. The file is
-    written atomically.
+    ``arrived`` marks a deposit that was not assumed because it already
+    showed up as cash; it still counts as this period's deposit. A second
+    run on the same day replaces that day's entry. The file is written
+    atomically.
     """
     path = Path(report_dir) / DEPOSIT_LEDGER
     try:
@@ -371,7 +415,10 @@ def record_deposit(
             and entry.get("on") == on
         )
     ]
-    entries.append({"date": day.isoformat(), "every": every, "on": on, "amount": float(amount)})
+    entry = {"date": day.isoformat(), "every": every, "on": on, "amount": float(amount)}
+    if arrived:
+        entry["arrived"] = True
+    entries.append(entry)
     entries.sort(key=lambda entry: entry["date"])
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
@@ -459,10 +506,23 @@ class RebalanceBot:
         portfolio = load_portfolio_file(self.portfolio_path)
         run_day = self.clock().date()
         scheduled = scheduled_deposit(portfolio, run_day)
-        contribution = scheduled + self.deposit
         options: dict[str, Any] = {}
         if self.holdings_loader is not None:
             options["holdings_loader"] = self.holdings_loader
+        arrived = 0.0
+        if scheduled > 0:
+            holdings = self._load_holdings(portfolio)
+            if holdings is not None:
+                # Plan with exactly the holdings that were checked.
+                options["holdings_loader"] = lambda: holdings
+                if deposit_arrived(portfolio.report_dir, run_day, holdings.cash, scheduled):
+                    logger.info(
+                        "Einzahlung von %.2f EUR ist bereits als Cash im Bestand; "
+                        "sie wird nicht zusätzlich angenommen.",
+                        scheduled,
+                    )
+                    arrived, scheduled = scheduled, 0.0
+        contribution = scheduled + self.deposit
         if contribution > 0:
             # Only planned: the deposit is added to the plan's cash, nothing moves.
             options["contribution"] = contribution
@@ -499,12 +559,13 @@ class RebalanceBot:
                 "amount": plan.contribution,
                 "scheduled": scheduled,
                 "one_off": self.deposit,
-                "every": portfolio.deposit.every if scheduled else None,
+                "every": portfolio.deposit.every if scheduled or arrived else None,
                 "on": (
                     portfolio.deposit.on.isoformat()
-                    if scheduled and portfolio.deposit.on
+                    if (scheduled or arrived) and portfolio.deposit.on
                     else None
                 ),
+                "arrived": arrived,
                 "assumed": plan.contribution > 0,
                 "note": DEPOSIT_NOTE if plan.contribution > 0 else None,
             },
@@ -543,15 +604,33 @@ class RebalanceBot:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(journal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         logger.info("Dry-Run-Journal: %s", path)
-        if scheduled > 0:
+        if scheduled > 0 or arrived > 0:
             record_deposit(
                 portfolio.report_dir,
                 run_day,
                 portfolio.deposit.every,
                 portfolio.deposit.on.isoformat() if portfolio.deposit.on else None,
-                scheduled,
+                scheduled or arrived,
+                arrived=arrived > 0,
             )
         return path
+
+    def _load_holdings(self, portfolio: PortfolioFile) -> Holdings | None:
+        """The holdings the plan will use, or None if they cannot be read.
+
+        Only used to see whether a deposit already arrived; on an error the
+        run goes on as before and the refresh reads (and reports) them.
+        """
+        try:
+            if self.holdings_loader is not None:
+                return self.holdings_loader()
+            return load_holdings_file(portfolio.holdings_file)
+        except Exception as exc:  # noqa: BLE001 - the refresh reports it
+            logger.warning(
+                "Bestand vorab nicht lesbar (%s); Einzahlung ohne Abgleich angenommen.",
+                type(exc).__name__,
+            )
+            return None
 
     async def run_guarded(self) -> Path:
         """Run once; retry network failures, record and report the outcome.

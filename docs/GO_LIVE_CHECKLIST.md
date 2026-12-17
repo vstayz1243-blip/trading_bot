@@ -97,9 +97,14 @@ bleibt gesperrt.
   Stornierungen verbrauchen kein Budget, verlangen aber ein lesbares Journal.
 - Unlesbares/ungültiges Journal oder unbekanntes Ordervolumen → Order
   blockiert (fail closed).
-- Bekannte Einschränkung: Das Volumen wird aus Menge × Entscheidungskurs in
-  **Instrumentenwährung** berechnet. Vor einem Go-Live muss es in
-  Kontowährung (EUR) umgerechnet werden (siehe Bedingungen unten).
+- Das Volumen (Menge × Entscheidungskurs in Instrumentenwährung) wird vor
+  der Prüfung in **EUR** umgerechnet (seit 2026-12-17). Die Währung kommt aus
+  der Trading-212-Instrumentenliste (`currencyCode`). EUR zählt unverändert,
+  GBX (Pence) wird über GBP gerechnet. Jede andere Währung braucht einen
+  ausdrücklich übergebenen Wechselkurs (`OrderGuard.fx_rate`); einen
+  Standard-Kursgeber gibt es bewusst nicht. Unbekannte Währung oder kein
+  gültiger Kurs → Order blockiert (fail closed). Das Journal hält je Order
+  den EUR-Betrag sowie Betrag und Währung des Instruments fest.
 
 ## 5. Bedingungen, bevor `DRY_RUN` überhaupt erwogen wird
 
@@ -110,8 +115,10 @@ Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
       Journal und Backtests (ohne Look-ahead, mit Gebühren und Slippage)
       stimmen plausibel überein.
 - [ ] Komplette Testsuite grün: `.venv/bin/python -m pytest -q`.
-- [ ] Ordervolumen des Tageslimits in EUR (inkl. Wechselkurs) statt in
-      Instrumentenwährung berechnet.
+- [x] Ordervolumen des Tageslimits in EUR (inkl. Wechselkurs) statt in
+      Instrumentenwährung berechnet. Offen bleibt eine bewusst gewählte
+      Kursquelle, falls Nicht-EUR-Instrumente gehandelt werden sollen;
+      ohne sie sind diese Orders gesperrt.
 - [ ] Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`, Portfolio-Limits,
       Tageslimit) bewusst festgelegt und schriftlich begründet.
 - [ ] Kill-Switch manuell getestet (Datei und Umgebungsvariable) – Order

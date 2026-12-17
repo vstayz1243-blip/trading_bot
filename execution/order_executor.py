@@ -159,6 +159,8 @@ class OrderExecutor:
         self._ensure_not_blocked()
 
         reference_price = decision.current_price
+        # Währung des Referenzkurses; ohne sie blockiert das Tageslimit.
+        currency = self._instrument_currency(ticker)
 
         # Frühe Prüfung der zusätzlichen Sperren, bevor eine persistente
         # Ausführungssperre gesetzt wird. Die verbindliche Prüfung erfolgt
@@ -168,12 +170,13 @@ class OrderExecutor:
             ticker=ticker,
             quantity=quantity,
             notional=self._notional(quantity, reference_price),
+            currency=currency,
         )
 
         if decision.action == Action.BUY:
-            result = self._execute_buy(ticker, quantity, reference_price)
+            result = self._execute_buy(ticker, quantity, reference_price, currency)
         else:
-            result = self._execute_sell(ticker, quantity, reference_price)
+            result = self._execute_sell(ticker, quantity, reference_price, currency)
 
         # Die Sperre wird nur aufgehoben, wenn die komplette Ausführung
         # inklusive der erforderlichen Positions-/Stop-Prüfungen erfolgreich war.
@@ -449,6 +452,7 @@ class OrderExecutor:
         ticker: str,
         quantity: float,
         notional: float | None,
+        currency: str | None = None,
     ) -> None:
         """Kill-Switch, Go-Live-Bestätigung und Tageslimit prüfen.
 
@@ -466,7 +470,38 @@ class OrderExecutor:
                 getattr(self.trading212, "base_url", None)
             ),
             reserve=False,
+            currency=currency,
         )
+
+    def _instrument_currency(self, ticker: str) -> str | None:
+        """Währung des Instruments laut Trading-212-Instrumentenliste.
+
+        None, wenn sie nicht eindeutig bestimmbar ist; der Order-Guard
+        blockiert die Order dann (Tageslimit in EUR, fail closed).
+        """
+        try:
+            instruments = self.trading212.get_instruments()
+            matches = [
+                item
+                for item in instruments
+                if isinstance(item, dict) and item.get("ticker") == ticker
+            ]
+        except Exception as exc:  # noqa: BLE001 - fail closed im Guard
+            logger.error(
+                "Instrumentenliste nicht lesbar (%s); Order wird blockiert.",
+                type(exc).__name__,
+            )
+            return None
+        codes = {
+            str(item["currencyCode"]).strip().upper()
+            for item in matches
+            if isinstance(item.get("currencyCode"), str)
+            and item["currencyCode"].strip()
+        }
+        if len(codes) != 1:
+            logger.error("Währung für %s nicht eindeutig: %s", ticker, sorted(codes))
+            return None
+        return codes.pop()
 
     def _require_demo_execution(self) -> None:
         base_url = getattr(self.trading212, "base_url", None)
@@ -854,6 +889,7 @@ class OrderExecutor:
         ticker: str,
         quantity: float,
         reference_price: float | None = None,
+        currency: str | None = None,
     ) -> dict[str, Any]:
         positions = self._get_positions()
         existing_position = self._find_position(ticker, positions)
@@ -898,6 +934,7 @@ class OrderExecutor:
             ticker=ticker,
             quantity=quantity,
             notional=self._notional(quantity, reference_price),
+            currency=currency,
         )
 
         # Exceptions bleiben absichtlich unhandled: die persistente Sperre
@@ -906,6 +943,7 @@ class OrderExecutor:
             ticker=ticker,
             quantity=quantity,
             reference_price=reference_price,
+            currency=currency,
         )
 
         if not isinstance(order, dict):
@@ -956,6 +994,7 @@ class OrderExecutor:
         ticker: str,
         quantity: float,
         reference_price: float | None = None,
+        currency: str | None = None,
     ) -> dict[str, Any]:
         positions = self._get_positions()
         position = self._find_position(ticker, positions)
@@ -1080,12 +1119,14 @@ class OrderExecutor:
             ticker=ticker,
             quantity=-quantity,
             notional=self._notional(quantity, reference_price),
+            currency=currency,
         )
 
         order = self.trading212.place_market_order(
             ticker=ticker,
             quantity=-quantity,
             reference_price=reference_price,
+            currency=currency,
         )
 
         if not isinstance(order, dict):

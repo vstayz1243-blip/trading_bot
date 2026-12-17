@@ -129,6 +129,7 @@ class Trading212Client:
         endpoint: str,
         payload: Any,
         notional: float | None,
+        currency: str | None = None,
     ) -> None:
         """Zusätzliche Sperren unmittelbar vor jedem schreibenden Request.
 
@@ -145,6 +146,7 @@ class Trading212Client:
             notional=notional,
             account_mode=account_mode_for(getattr(self, "base_url", None)),
             reserve=True,
+            currency=currency,
         )
 
     def _request(
@@ -152,6 +154,7 @@ class Trading212Client:
         method: str,
         endpoint: str,
         notional: float | None = None,
+        currency: str | None = None,
         **kwargs: Any,
     ) -> Any:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
@@ -163,7 +166,9 @@ class Trading212Client:
         if not retryable:
             # Jeder schreibende Request (Order, Stop, Storno) passiert die
             # zusätzlichen Sperren, bevor eine Verbindung aufgebaut wird.
-            self._guard_write(method, endpoint, kwargs.get("json"), notional)
+            self._guard_write(
+                method, endpoint, kwargs.get("json"), notional, currency
+            )
         attempts = self.max_retries + 1 if retryable else 1
 
         for attempt in range(attempts):
@@ -270,9 +275,12 @@ class Trading212Client:
         self,
         endpoint: str,
         notional: float | None = None,
+        currency: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        return self._request("POST", endpoint, notional=notional, **kwargs)
+        return self._request(
+            "POST", endpoint, notional=notional, currency=currency, **kwargs
+        )
 
     def delete(self, endpoint: str, **kwargs: Any) -> Any:
         return self._request("DELETE", endpoint, **kwargs)
@@ -397,7 +405,13 @@ class Trading212Client:
         quantity: float,
         extended_hours: bool = False,
         reference_price: float | None = None,
+        currency: str | None = None,
     ) -> dict[str, Any]:
+        """Marktorder; ``reference_price`` in ``currency`` (Instrumentwährung).
+
+        Ohne Referenzkurs oder Währung kann das Tageslimit (in EUR) nicht
+        geprüft werden; der Order-Guard blockiert die Order dann.
+        """
         self._require_demo_order_permission()
         self._validate_ticker(ticker)
         self._validate_quantity(quantity)
@@ -426,6 +440,7 @@ class Trading212Client:
             "/equity/orders/market",
             json=payload,
             notional=notional,
+            currency=currency,
         )
 
         if not isinstance(result, dict):

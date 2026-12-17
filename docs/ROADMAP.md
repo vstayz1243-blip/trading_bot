@@ -401,6 +401,12 @@ gleich gewichtet.
   Tag als Cash im Bestand an, zählt der Plan es an diesem Tag doppelt. Die
   Mindestgröße prüft nur der Plan; eine Order, die erst die Limits kürzen,
   kann darunter fallen.
+- [x] Nachbesserungen (2026-12-17): Eine Order, die die Limits unter
+  `min_order` kürzen, wird blockiert. Ist der Cash im Bestand seit dem
+  letzten Journal eines früheren Tages um mindestens die Rate gestiegen,
+  gilt die Einzahlung als eingegangen und wird nicht zusätzlich angenommen
+  (Journal `"arrived"`, Ledger `"arrived": true`). Das Tageslimit der
+  Ausführungsschicht rechnet in EUR (Go-Live-Checkliste, Abschnitt 4).
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 

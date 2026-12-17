@@ -577,6 +577,7 @@ def test_run_once_plans_the_deposit_within_the_limits_and_marks_it_assumed(tmp_p
         "one_off": 20.0,
         "every": "monthly",
         "on": None,
+        "arrived": 0.0,
         "assumed": True,
         "note": journal["deposit"]["note"],
     }
@@ -689,3 +690,161 @@ def test_an_unreadable_deposit_ledger_assumes_no_deposit(tmp_path):
     record_deposit(reports, date(2026, 12, 4), "monthly", None, 500.0)
     assert (reports / "deposit-ledger.json.broken").read_text() == "{not json"
     assert scheduled_deposit(portfolio, date(2026, 12, 5)) == 0.0
+
+
+def test_a_buy_cut_below_min_order_by_the_limits_is_blocked():
+    # B has 995 of a 1,000 position cap left: the limits cut the 300 buy to
+    # 5, below the rule's min_order of 25; the cash stays.
+    plan = replace(
+        plan_with(
+            [order("BUY", "A", 300.0), order("BUY", "B", 300.0)],
+            values={"A": 0.0, "B": 995.0},
+            cash=600.0,
+        ),
+        rule=RebalanceRule(min_order=25.0),
+    )
+
+    buy_a, buy_b = apply_risk_limits(plan, LIMITS)
+
+    assert buy_a.status == "OK" and buy_a.notional == pytest.approx(300.0)
+    assert buy_b.status == "BLOCKED" and buy_b.quantity == 0.0
+    assert "max_position_value 1000" in buy_b.reason
+    assert "below min_order 25 after limits" in buy_b.reason
+
+
+def test_a_sale_cut_below_min_order_is_blocked_and_frees_no_cash():
+    plan = replace(
+        plan_with(
+            [order("SELL", "A", 2000.0), order("BUY", "B", 450.0)],
+            values={"A": 5000.0, "B": 0.0},
+        ),
+        rule=RebalanceRule(min_order=25.0),
+    )
+    tiny = RiskLimits(max_order_value=20.0, max_position_value=1000.0)
+
+    sell, buy = apply_risk_limits(plan, tiny)
+
+    assert sell.status == buy.status == "BLOCKED"
+    assert "below min_order 25 after limits" in sell.reason
+    assert sell.notional == buy.notional == 0.0
+
+
+def test_an_uncut_order_is_not_blocked_by_min_order_rounding():
+    plan = replace(
+        plan_with([order("BUY", "A", 25.0, price=3.0)], values={"A": 0.0}, cash=100.0),
+        rule=RebalanceRule(min_order=25.0),
+    )
+
+    (checked,) = apply_risk_limits(plan, RiskLimits(quantity_precision=0))
+
+    # 8 shares of 3.00 = 24: below min_order by rounding only, not by a limit.
+    assert checked.status == "OK" and checked.quantity == 8.0
+
+
+def _cash_journal(tmp_path, generated_at, cash, name=None):
+    reports = tmp_path / "reports"
+    reports.mkdir(exist_ok=True)
+    name = name or f"dry-run-{generated_at[:10]}.json"
+    (reports / name).write_text(json.dumps({"generated_at": generated_at, "cash": cash}))
+
+
+def _arrival_bot(tmp_path, cash, day=15, calls=None):
+    from backtesting.rebalance import Holdings
+
+    calls = calls if calls is not None else []
+    loaded = []
+
+    def loader():
+        loaded.append(1)
+        return Holdings(cash=cash)
+
+    def refresh(portfolio, contribution=0.0, holdings_loader=None):
+        calls.append((contribution, holdings_loader().cash))
+        return tmp_path / "plan.json", plan_with([], {"A": 0.0}, cash=cash)
+
+    bot = RebalanceBot(
+        deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 15}),
+        refresh=refresh,
+        holdings_loader=loader,
+        clock=lambda: datetime(2026, 12, day, 22, 30, tzinfo=timezone.utc),
+    )
+    return bot, calls, loaded
+
+
+def test_a_deposit_that_already_arrived_as_cash_is_not_assumed_twice(tmp_path):
+    _cash_journal(tmp_path, "2026-12-14T22:30:00+00:00", 100.0)
+    # Yesterday 100 cash, today 600: the 500 deposit is already there.
+    bot, calls, loaded = _arrival_bot(tmp_path, cash=600.0)
+
+    journal = json.loads(bot.run_once().read_text())
+
+    assert calls == [(0.0, 600.0)]
+    assert loaded == [1]  # the holdings are read once and reused by the plan
+    assert journal["deposit"]["scheduled"] == 0.0
+    assert journal["deposit"]["arrived"] == 500.0
+    assert journal["deposit"]["assumed"] is False
+    assert journal["deposit"]["every"] == "monthly"
+    ledger = json.loads((tmp_path / "reports" / "deposit-ledger.json").read_text())
+    assert ledger["entries"] == [
+        {"date": "2026-12-15", "every": "monthly", "on": None, "amount": 500.0, "arrived": True}
+    ]
+
+    # The next day the month's deposit counts as done.
+    later, later_calls, _ = _arrival_bot(tmp_path, cash=600.0, day=16)
+    later.run_once()
+    assert later_calls == [(0.0, 600.0)]
+
+
+def test_a_deposit_is_still_assumed_while_the_cash_has_not_risen(tmp_path):
+    _cash_journal(tmp_path, "2026-12-14T22:30:00+00:00", 100.0)
+    # A journal of today (a rerun) does not count as the earlier cash.
+    _cash_journal(tmp_path, "2026-12-15T10:00:00+00:00", -1000.0, name="dry-run-x.json")
+    bot, calls, _ = _arrival_bot(tmp_path, cash=450.0)
+
+    journal = json.loads(bot.run_once().read_text())
+
+    assert calls == [(500.0, 450.0)]
+    assert journal["deposit"]["scheduled"] == 500.0
+    assert journal["deposit"]["arrived"] == 0.0
+
+
+def test_without_an_earlier_journal_the_deposit_is_assumed(tmp_path):
+    bot, calls, _ = _arrival_bot(tmp_path, cash=5000.0)
+
+    bot.run_once()
+
+    assert calls == [(500.0, 5000.0)]
+
+
+def test_unreadable_holdings_fall_back_to_assuming_the_deposit(tmp_path):
+    path = deposit_portfolio(tmp_path, {"amount": 500, "every": "monthly", "day": 15})
+    calls = []
+
+    def refresh(portfolio, contribution=0.0):
+        calls.append(contribution)
+        return tmp_path / "plan.json", plan_with([], {"A": 0.0})
+
+    # No holdings file exists: the check is skipped, the refresh decides.
+    bot = RebalanceBot(
+        path,
+        refresh=refresh,
+        clock=lambda: datetime(2026, 12, 15, 22, 30, tzinfo=timezone.utc),
+    )
+    bot.run_once()
+
+    assert calls == [500.0]
+
+
+def test_deposit_arrived_picks_the_latest_earlier_journal(tmp_path):
+    from datetime import date
+
+    from bot.rebalance_bot import deposit_arrived
+
+    reports = tmp_path / "reports"
+    _cash_journal(tmp_path, "2026-12-10T22:30:00+00:00", 0.0)
+    _cash_journal(tmp_path, "2026-12-14T22:30:00+00:00", 400.0)
+    (reports / "dry-run-broken.json").write_text("{not json")
+
+    assert deposit_arrived(reports, date(2026, 12, 15), 900.0, 500.0) is True
+    assert deposit_arrived(reports, date(2026, 12, 15), 899.0, 500.0) is False
+    assert deposit_arrived(reports, date(2026, 12, 10), 900.0, 500.0) is False

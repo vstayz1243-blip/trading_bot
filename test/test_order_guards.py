@@ -56,6 +56,13 @@ class RecordingBroker:
     def get_pending_orders(self):
         return list(self._orders)
 
+    # Currency of the instrument (Trading 212 instrument list); EUR keeps the
+    # notionals of these tests unconverted.
+    currency = "EUR"
+
+    def get_instruments(self):
+        return [{"ticker": "AAPL_US_EQ", "currencyCode": self.currency}]
+
     def place_market_order(self, **kwargs):
         self.broker_calls.append(("place_market_order", kwargs))
         return {"id": 1}
@@ -454,6 +461,7 @@ def test_reservation_accumulates_per_day(tmp_path, guard):
             notional=400.0,
             account_mode="demo",
             reserve=True,
+            currency="EUR",
         )
 
     assert guard.used_notional(TODAY) == 800.0
@@ -465,6 +473,7 @@ def test_reservation_accumulates_per_day(tmp_path, guard):
             notional=300.0,
             account_mode="demo",
             reserve=True,
+            currency="EUR",
         )
     assert guard.used_notional(TODAY) == 800.0
 
@@ -481,6 +490,7 @@ def test_check_only_does_not_reserve(tmp_path, guard):
         notional=500.0,
         account_mode="demo",
         reserve=False,
+        currency="EUR",
     )
     assert not guard.journal_path(TODAY).exists()
 
@@ -618,11 +628,13 @@ def test_client_without_guard_is_blocked(tmp_path):
 def test_client_reserves_notional_before_sending(tmp_path, guard):
     client = make_http_client(guard)
 
-    client.place_market_order("AAPL_US_EQ", 6.0, reference_price=100.0)
+    client.place_market_order("AAPL_US_EQ", 6.0, reference_price=100.0, currency="EUR")
     assert guard.used_notional(TODAY) == 600.0
 
     with pytest.raises(OrderGuardError, match="Tageslimit"):
-        client.place_market_order("AAPL_US_EQ", -5.0, reference_price=100.0)
+        client.place_market_order(
+            "AAPL_US_EQ", -5.0, reference_price=100.0, currency="EUR"
+        )
 
     assert client.session.request.call_count == 1
 
@@ -1021,3 +1033,152 @@ def test_static_executor_dry_run_check_precedes_guards():
         "_guard_broker_call"
     )
     assert names.index("_ensure_not_blocked") < names.index("_guard_broker_call")
+
+
+# ----------------------------------------------------------------------
+# Daily limit in the account currency (EUR)
+# ----------------------------------------------------------------------
+
+def _buy(guard, notional, currency, reserve=True):
+    guard.check(
+        kind="market_buy",
+        ticker="AAPL_US_EQ",
+        quantity=1.0,
+        notional=notional,
+        account_mode="demo",
+        reserve=reserve,
+        currency=currency,
+    )
+
+
+@pytest.mark.parametrize("currency", [None, "", "  ", 840])
+def test_unknown_currency_blocks_the_order(guard, currency):
+    with pytest.raises(OrderGuardError, match="Währung"):
+        _buy(guard, 10.0, currency)
+    assert not guard.journal_path(TODAY).exists()
+
+
+def test_foreign_currency_without_rate_blocks_the_order(guard):
+    with pytest.raises(OrderGuardError, match="Wechselkurs USD/EUR"):
+        _buy(guard, 10.0, "USD")
+    assert not guard.journal_path(TODAY).exists()
+
+
+@pytest.mark.parametrize("rate", [None, 0.0, -1.0, float("nan"), float("inf"), True, "0.9"])
+def test_invalid_exchange_rates_block_the_order(order_guard_factory, rate):
+    guard = order_guard_factory(today=TODAY, fx_rate=lambda code: rate)
+
+    with pytest.raises(OrderGuardError, match="Wechselkurs"):
+        _buy(guard, 10.0, "USD")
+
+
+def test_foreign_notional_is_converted_to_eur_before_the_limit(order_guard_factory):
+    guard = order_guard_factory(today=TODAY, fx_rate={"USD": 0.9}.get)
+
+    # 1,100 USD are 990 EUR: within the 1,000 EUR limit.
+    _buy(guard, 1100.0, "usd")
+    assert guard.used_notional(TODAY) == pytest.approx(990.0)
+    (entry,) = json.loads(guard.journal_path(TODAY).read_text())["orders"]
+    assert entry["currency"] == "EUR"
+    assert entry["notional"] == pytest.approx(990.0)
+    assert entry["instrument_notional"] == 1100.0
+    assert entry["instrument_currency"] == "USD"
+
+    # Another 20 USD (18 EUR) would exceed it.
+    with pytest.raises(OrderGuardError, match="Tageslimit"):
+        _buy(guard, 20.0, "USD")
+
+
+def test_a_rate_above_one_makes_the_limit_stricter(order_guard_factory):
+    guard = order_guard_factory(today=TODAY, fx_rate={"GBP": 1.2}.get)
+
+    # 900 GBP are 1,080 EUR: blocked, although 900 < 1,000.
+    with pytest.raises(OrderGuardError, match="Tageslimit"):
+        _buy(guard, 900.0, "GBP", reserve=False)
+
+
+def test_pence_are_converted_via_pounds(order_guard_factory):
+    guard = order_guard_factory(today=TODAY, fx_rate={"GBP": 1.2}.get)
+
+    # 50,000 GBX = 500 GBP = 600 EUR.
+    _buy(guard, 50_000.0, "GBX")
+    assert guard.used_notional(TODAY) == pytest.approx(600.0)
+
+
+def test_eur_orders_need_no_rate(guard):
+    _buy(guard, 400.0, "EUR")
+    assert guard.used_notional(TODAY) == 400.0
+
+
+def test_stop_loss_and_cancel_need_no_currency(guard):
+    for kind in ("stop_loss", "cancel"):
+        guard.check(
+            kind=kind,
+            ticker="AAPL_US_EQ",
+            quantity=-1.0,
+            notional=None,
+            account_mode="demo",
+            reserve=True,
+        )
+
+
+def test_executor_blocks_a_foreign_instrument_without_rate(tmp_path, guard):
+    broker = RecordingBroker()
+    broker.currency = "USD"
+    executor, broker = make_executor(tmp_path, guard, broker)
+
+    with pytest.raises(OrderGuardError, match="Wechselkurs"):
+        executor.execute(decision())
+
+    assert broker.broker_calls == []
+
+
+@pytest.mark.parametrize(
+    "instruments",
+    [
+        [],
+        [{"ticker": "OTHER_EQ", "currencyCode": "EUR"}],
+        [{"ticker": "AAPL_US_EQ"}],
+        [
+            {"ticker": "AAPL_US_EQ", "currencyCode": "EUR"},
+            {"ticker": "AAPL_US_EQ", "currencyCode": "USD"},
+        ],
+        RuntimeError("offline"),
+    ],
+)
+def test_executor_blocks_when_the_currency_is_unclear(tmp_path, guard, instruments):
+    broker = RecordingBroker()
+
+    def get_instruments():
+        if isinstance(instruments, Exception):
+            raise instruments
+        return instruments
+
+    broker.get_instruments = get_instruments
+    executor, broker = make_executor(tmp_path, guard, broker)
+
+    with pytest.raises(OrderGuardError, match="Währung"):
+        executor.execute(decision())
+
+    assert broker.broker_calls == []
+
+
+def test_executor_passes_the_currency_to_the_broker(tmp_path, guard):
+    executor, broker = make_executor(tmp_path, guard)
+
+    # As in the control test, the fake position never appears after the buy.
+    with pytest.raises(Exception, match="Position"):
+        executor.execute(decision())
+
+    name, kwargs = broker.broker_calls[0]
+    assert name == "place_market_order" and kwargs["currency"] == "EUR"
+
+
+def test_client_market_order_without_currency_is_blocked(tmp_path, guard):
+    client = make_http_client(guard)
+
+    with pytest.raises(OrderGuardError, match="Währung"):
+        client.place_market_order("AAPL_US_EQ", 1.0, reference_price=10.0)
+
+    client.session.request.assert_not_called()
+    assert not guard.journal_path(TODAY).exists()

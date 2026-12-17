@@ -30,6 +30,10 @@ def _confirmed_order_guard(monkeypatch, confirmed_order_guard):
     )
 
 
+# Instrument list of the mocked client: the reference price is in EUR.
+EUR_INSTRUMENTS = [{"ticker": "AAPL_US_EQ", "currencyCode": "EUR"}]
+
+
 def make_decision(
     action: Action = Action.BUY,
     quantity: float = 2.0,
@@ -152,6 +156,8 @@ def test_dry_run_never_submits_order():
     assert result["quantity"] == 2.0
 
     trading212.place_market_order.assert_not_called()
+    # The dry run does not even look up the instrument's currency.
+    trading212.get_instruments.assert_not_called()
 
 
 def test_hold_never_submits_order():
@@ -165,6 +171,7 @@ def test_hold_never_submits_order():
 
 def test_sell_order_uses_negative_quantity(tmp_path):
     trading212 = Mock()
+    trading212.get_instruments.return_value = EUR_INSTRUMENTS
     trading212.base_url = DEMO_BASE_URL
     trading212.demo_orders_enabled = True
 
@@ -207,6 +214,7 @@ def test_sell_order_uses_negative_quantity(tmp_path):
 
 def test_buy_order_uses_positive_quantity(tmp_path):
     trading212 = Mock()
+    trading212.get_instruments.return_value = EUR_INSTRUMENTS
     trading212.base_url = DEMO_BASE_URL
     trading212.demo_orders_enabled = True
 
@@ -240,6 +248,7 @@ def test_buy_order_uses_positive_quantity(tmp_path):
         ticker="AAPL_US_EQ",
         quantity=2.0,
         reference_price=100.0,
+        currency="EUR",
     )
     executor._place_and_verify_stop.assert_called_once()
 
@@ -335,6 +344,7 @@ def test_executor_rejects_unknown_action():
 
 def test_buy_order_is_not_retried_when_position_is_not_visible(tmp_path):
     trading212 = Mock()
+    trading212.get_instruments.return_value = EUR_INSTRUMENTS
     trading212.base_url = DEMO_BASE_URL
     trading212.demo_orders_enabled = True
 
@@ -359,12 +369,14 @@ def test_buy_order_is_not_retried_when_position_is_not_visible(tmp_path):
         ticker="AAPL_US_EQ",
         quantity=2.0,
         reference_price=100.0,
+        currency="EUR",
     )
 
 def test_persistent_lock_blocks_orders_after_restart(tmp_path):
     from execution.order_executor import OrderExecutionError
 
     client = Mock()
+    client.get_instruments.return_value = EUR_INSTRUMENTS
     client.base_url = DEMO_BASE_URL
     client.demo_orders_enabled = True
 
@@ -400,6 +412,7 @@ def test_market_order_timeout_persists_lock_and_prevents_retry(tmp_path):
     import json
 
     client = Mock()
+    client.get_instruments.return_value = EUR_INSTRUMENTS
     client.base_url = DEMO_BASE_URL
     client.demo_orders_enabled = True
     client.get_positions.return_value = []
@@ -437,6 +450,7 @@ def test_market_order_timeout_persists_lock_and_prevents_retry(tmp_path):
         ticker="AAPL_US_EQ",
         quantity=2.0,
         reference_price=100.0,
+        currency="EUR",
     )
 
 
@@ -444,6 +458,7 @@ def test_stop_loss_failure_persists_lock(tmp_path):
     import json
 
     client = Mock()
+    client.get_instruments.return_value = EUR_INSTRUMENTS
     client.base_url = DEMO_BASE_URL
     client.demo_orders_enabled = True
 
