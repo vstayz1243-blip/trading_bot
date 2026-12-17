@@ -413,9 +413,15 @@ gleich gewichtet.
   Das Journal zeigt zusätzlich `cash_after_checked` (Cash nach den
   geprüften Orders), Beträge auf Cent gerundet, und markiert Kurse eines
   Laufs vor 18:00 Uhr (Frankfurt) am Kurstag als vorläufig
-  (`"provisional_prices"`). Offen: Der feste Positions-Cap von 5.000 €
-  liegt ab etwa 30.000 € Depotwert unter dem Zielwert je Titel und bremst
-  dann jeden Kauf; Änderung nur mit Freigabe.
+  (`"provisional_prices"`).
+- [x] Positions-Cap (entschieden 2026-12-17, Variante A): Der feste Cap
+  von 5.000 € bleibt. Er liegt ab etwa 30.000 € Depotwert unter dem
+  Zielwert je Titel; das Depot lag am 14.12. bei rund 4.900 €. Statt ihn
+  vorsorglich anzuheben, warnen Log, Journal (`"position_cap_warning"`) und
+  Wochenübersicht, sobald er unter Ziel + Band liegt (bei sechs gleichen
+  Gewichten ab etwa 25.400 €). Dann wird mit echten Zahlen neu entschieden,
+  etwa zwischen einem höheren festen Cap und einem Cap aus einem
+  bestätigten Depotwert; jede Änderung nur mit Freigabe.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 

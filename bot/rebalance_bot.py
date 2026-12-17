@@ -368,6 +368,57 @@ def cash_after_limits(plan: RebalancePlan, checked: tuple[CheckedOrder, ...]) ->
     return cash
 
 
+def _eur(value: float) -> str:
+    """``12345.6`` as ``12.346`` (German thousands separator, whole euros)."""
+    return f"{value:,.0f}".replace(",", ".")
+
+
+def position_cap_warning(plan: RebalancePlan, limits: Limits) -> dict[str, Any] | None:
+    """Early warning that the fixed position cap starts to shape the portfolio.
+
+    The portfolio limits cap each position at ``max_position_value`` EUR.
+    Once that is below an asset's target plus the rebalancing band (of the
+    depot value), the cap can stop the asset before it even leaves its band;
+    a little later it lies below the target itself and the asset can never
+    reach it. Returns the details and a German message, or None while the
+    cap is above target + band for every asset (or for fixed limits and an
+    unusable depot value). Changes no limit.
+    """
+    if not isinstance(limits, PortfolioRiskLimits):
+        return None
+    equity = plan.equity
+    if isinstance(equity, bool) or not math.isfinite(equity) or equity <= 0 or not plan.rows:
+        return None
+    cap = limits.max_position_value
+    band = plan.rule.band
+    assets = [
+        row.asset for row in plan.rows if cap < (row.target_weight + band) * equity
+    ]
+    if not assets:
+        return None
+    largest = max(row.target_weight for row in plan.rows)
+    below_target_from = cap / largest if largest > 0 else None
+    message = (
+        f"Fester Positions-Cap {_eur(cap)} € liegt unter Ziel + Band "
+        f"({band * 100:g} Punkte) für {len(assets)} Titel bei {_eur(equity)} € "
+        "Depotwert."
+    )
+    if below_target_from is not None:
+        message += (
+            f" Ab {_eur(below_target_from)} € Depotwert erreichen sie ihr Ziel "
+            "nicht mehr."
+        )
+    message += " Cap überprüfen (Freigabe nötig, docs/proposals/risk-limits-2026-12-14.md)."
+    return {
+        "position_cap": cap,
+        "equity": equity,
+        "band": band,
+        "assets": assets,
+        "below_target_from": below_target_from,
+        "message": message,
+    }
+
+
 def prices_provisional(as_of: datetime, now: datetime) -> bool:
     """Whether the plan's prices may still be today's unfinished bar.
 
@@ -647,6 +698,9 @@ class RebalanceBot:
                 DEFAULT_RUN_AT.strftime("%H:%M"),
             )
         cash_checked = cash_after_limits(plan, checked)
+        cap_warning = position_cap_warning(plan, self.limits)
+        if cap_warning is not None:
+            logger.warning(cap_warning["message"])
         for order in checked:
             logger.info(
                 "DRY-RUN (nicht gesendet): %s %s %.6f ~ %.2f | %s (%s)",
@@ -697,6 +751,7 @@ class RebalanceBot:
                 "allowance_left": plan.allowance_left,
             },
             "risk_limits": limits_journal(plan, self.limits),
+            "position_cap_warning": cap_warning,
             "orders": [
                 {
                     "side": order.side,

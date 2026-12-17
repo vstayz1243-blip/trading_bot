@@ -994,3 +994,77 @@ def test_the_journal_flags_provisional_prices_and_the_checked_cash(tmp_path, cap
     assert journal["cash_after"] == 0.0
     assert journal["cash_after_checked"] == pytest.approx(1_500.0)
     assert journal["orders"][0]["fee"] == 0.0
+
+
+# Early warning that the fixed 5,000 EUR position cap starts to shape the
+# portfolio (variant A of the cap discussion: no limit changes).
+
+from bot.rebalance_bot import position_cap_warning
+
+
+def six_asset_plan(equity):
+    weights = (0.1667, 0.1667, 0.1667, 0.1667, 0.1666, 0.1666)
+    rows = tuple(
+        AssetRow(f"X{i}", 0.0, 10.0, equity * weight, weight, weight, 0.0, 0.0)
+        for i, weight in enumerate(weights)
+    )
+    return replace(portfolio_plan(equity, [], {}), rows=rows, rule=RebalanceRule(band=0.03))
+
+
+@pytest.mark.parametrize(
+    ("equity", "warned"),
+    [
+        (4_941.0, 0),  # the real depot of 14 December
+        (25_000.0, 0),  # 0.1967 x 25,000 = 4,917.5: cap still above target + band
+        # The four 16.67 % assets from 25,419 (0.1967 x 25,425 = 5,001),
+        # the two 16.66 % ones from 25,432.
+        (25_425.0, 4),
+        (25_500.0, 6),
+        (37_345.0, 6),  # the example holdings of the dry run
+    ],
+)
+def test_the_cap_warning_starts_once_the_cap_is_below_target_plus_band(equity, warned):
+    warning = position_cap_warning(six_asset_plan(equity), PORTFOLIO_RISK_LIMITS)
+
+    if not warned:
+        assert warning is None
+        return
+    assert len(warning["assets"]) == warned
+    assert warning["position_cap"] == 5_000.0
+    assert warning["below_target_from"] == pytest.approx(5_000.0 / 0.1667)
+    assert "Ab 29.994 € Depotwert erreichen sie ihr Ziel nicht mehr" in warning["message"]
+    assert "Freigabe nötig" in warning["message"]
+
+
+def test_no_cap_warning_for_fixed_limits_or_an_unusable_depot_value():
+    assert position_cap_warning(six_asset_plan(40_000.0), LIMITS) is None
+    for equity in (0.0, float("nan"), -1.0):
+        plan = replace(six_asset_plan(40_000.0), equity=equity)
+        assert position_cap_warning(plan, PORTFOLIO_RISK_LIMITS) is None
+
+
+def test_the_journal_and_log_carry_the_cap_warning(tmp_path, caplog):
+    plan = six_asset_plan(37_345.0)
+    bot = RebalanceBot(
+        write_portfolio(tmp_path),
+        refresh=lambda portfolio: (tmp_path / "plan.json", plan),
+        clock=lambda: datetime(2026, 12, 14, 22, 30, tzinfo=timezone.utc),
+    )
+
+    with caplog.at_level("WARNING"):
+        journal = json.loads(bot.run_once().read_text())
+
+    warning = journal["position_cap_warning"]
+    assert warning["assets"] == [f"X{i}" for i in range(6)]
+    assert "Fester Positions-Cap 5.000 €" in caplog.text
+    # Only a warning: the limits that applied are unchanged.
+    assert journal["risk_limits"]["max_position_value"] == 5_000.0
+
+    small = tmp_path / "small"
+    small.mkdir()
+    bot = RebalanceBot(
+        write_portfolio(small),
+        refresh=lambda portfolio: (small / "plan.json", six_asset_plan(4_941.0)),
+        clock=lambda: datetime(2026, 12, 14, 22, 30, tzinfo=timezone.utc),
+    )
+    assert json.loads(bot.run_once().read_text())["position_cap_warning"] is None

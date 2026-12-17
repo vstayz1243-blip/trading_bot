@@ -331,3 +331,30 @@ def test_without_run_status_files_the_page_is_unchanged(tmp_path):
     summary = summarize_reports(tmp_path, today=TODAY)
     assert summary.run_statuses == () and summary.missed_runs == ()
     assert "Lauf-Status" not in render_markdown(summary)
+
+
+def test_the_position_cap_warning_of_the_latest_journal_is_listed(tmp_path):
+    write_plan(tmp_path, date(2026, 12, 8))
+    write_plan(tmp_path, date(2026, 12, 9))
+    old = write_journal(tmp_path, date(2026, 12, 8), ["OK"])
+    journal = json.loads(old.read_text())
+    journal["position_cap_warning"] = {"message": "Alte Warnung"}
+    old.write_text(json.dumps(journal))
+    latest = write_journal(tmp_path, date(2026, 12, 9), ["OK"])
+    journal = json.loads(latest.read_text())
+    journal["position_cap_warning"] = {"message": "Fester Positions-Cap 5.000 € liegt unter Ziel + Band"}
+    latest.write_text(json.dumps(journal))
+
+    summary = summarize_reports(tmp_path, today=TODAY)
+
+    assert summary.cap_warning.startswith("Fester Positions-Cap 5.000 €")
+    markdown = render_markdown(summary)
+    assert "- Fester Positions-Cap 5.000 € liegt unter Ziel + Band" in markdown
+    assert "Alte Warnung" not in markdown
+
+
+def test_no_position_cap_warning_without_one_in_the_journal(tmp_path):
+    write_plan(tmp_path, date(2026, 12, 9))
+    write_journal(tmp_path, date(2026, 12, 9), ["OK"])
+
+    assert summarize_reports(tmp_path, today=TODAY).cap_warning is None

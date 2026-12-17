@@ -865,7 +865,13 @@ orders) and `cash_after_checked` (after the orders as checked, including fee
 and tax), both rounded to cents, and each order's `fee`. A run before 18:00
 Frankfurt time on the day of the last price (for example a manual `--once`
 during trading hours) may plan with today's unfinished bar: it logs a warning
-and sets `"provisional_prices": true`. It refuses to run unless `DRY_RUN` is
+and sets `"provisional_prices": true`. Once the fixed position cap
+(5,000 EUR) lies below an asset's target plus the band of the depot value
+(for six equal weights from about 25,400 EUR), the run logs a warning and
+the journal's `"position_cap_warning"` names the assets and the depot value
+from which they can no longer reach their target (about 30,000 EUR); the
+weekly summary repeats it. It only warns: the limits stay as they are until
+a deliberate, approved change. It refuses to run unless `DRY_RUN` is
 True, imports neither the broker client nor the order executor, reads no
 credentials and sends no order. `--once` runs it a single time now; a run
 that fails on a network outage is retried (see the launchd notes above). The
