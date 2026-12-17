@@ -34,12 +34,16 @@ def make_market_data(
     fx_rate=1.0,
     cash=100.0,
     positions=None,
+    currency=None,
+    account_currency=None,
 ):
     return SimpleNamespace(
         current_price=price,
         fx_rate_to_account=fx_rate,
         account_cash=cash,
         positions=[] if positions is None else positions,
+        currency=currency,
+        account_currency=account_currency,
     )
 
 
@@ -197,3 +201,32 @@ def test_rejects_invalid_configuration(max_order_value, precision):
             max_order_value=max_order_value,
             quantity_precision=precision,
         )
+
+
+def test_sized_order_carries_currency_and_eur_rate(service, risk_manager):
+    decision, _ = service.prepare_order(
+        make_decision(Action.BUY),
+        make_market_data(
+            fx_rate=0.9, cash=100.0, currency="usd", account_currency="EUR"
+        ),
+        risk_manager,
+    )
+
+    assert decision is not None
+    assert decision.price_currency == "USD"
+    assert decision.fx_rate_to_eur == 0.9
+
+
+def test_sized_order_has_no_eur_rate_for_non_eur_account(service, risk_manager):
+    decision, _ = service.prepare_order(
+        make_decision(Action.BUY),
+        make_market_data(
+            fx_rate=0.8, cash=100.0, currency="USD", account_currency="GBP"
+        ),
+        risk_manager,
+    )
+
+    assert decision is not None
+    assert decision.price_currency == "USD"
+    # The rate is USD->GBP, not USD->EUR; the order guard must block.
+    assert decision.fx_rate_to_eur is None

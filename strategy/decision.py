@@ -18,6 +18,11 @@ class TradingDecision:
     reason: str
     current_price: float
     quantity: float = 0.0
+    # Currency of ``current_price`` and the rate to EUR (EUR per unit of
+    # that currency). Optional; without them the order guard blocks any
+    # non-dry-run order because the daily limit (EUR) cannot be checked.
+    price_currency: str | None = None
+    fx_rate_to_eur: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ticker, str) or not self.ticker.strip():
@@ -56,6 +61,24 @@ class TradingDecision:
         if self.quantity < 0:
             raise ValueError(
                 "Die Ordermenge darf nicht negativ sein."
+            )
+
+        if self.price_currency is not None and (
+            not isinstance(self.price_currency, str)
+            or not self.price_currency.strip()
+        ):
+            raise ValueError(
+                "price_currency muss None oder ein Währungscode sein."
+            )
+
+        if self.fx_rate_to_eur is not None and (
+            isinstance(self.fx_rate_to_eur, bool)
+            or not isinstance(self.fx_rate_to_eur, (int, float))
+            or not math.isfinite(self.fx_rate_to_eur)
+            or self.fx_rate_to_eur <= 0
+        ):
+            raise ValueError(
+                "fx_rate_to_eur muss None oder positiv und endlich sein."
             )
 
     def to_dict(self) -> dict[str, Any]:

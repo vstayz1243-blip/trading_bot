@@ -42,6 +42,7 @@ def make_decision(
         reason="Testentscheidung",
         current_price=100.0,
         quantity=quantity,
+        price_currency="EUR",
     )
 
 
@@ -240,6 +241,8 @@ def test_buy_order_uses_positive_quantity(tmp_path):
         ticker="AAPL_US_EQ",
         quantity=2.0,
         reference_price=100.0,
+        price_currency="EUR",
+        fx_rate_to_eur=None,
     )
     executor._place_and_verify_stop.assert_called_once()
 
@@ -359,6 +362,8 @@ def test_buy_order_is_not_retried_when_position_is_not_visible(tmp_path):
         ticker="AAPL_US_EQ",
         quantity=2.0,
         reference_price=100.0,
+        price_currency="EUR",
+        fx_rate_to_eur=None,
     )
 
 def test_persistent_lock_blocks_orders_after_restart(tmp_path):
@@ -437,6 +442,8 @@ def test_market_order_timeout_persists_lock_and_prevents_retry(tmp_path):
         ticker="AAPL_US_EQ",
         quantity=2.0,
         reference_price=100.0,
+        price_currency="EUR",
+        fx_rate_to_eur=None,
     )
 
 
