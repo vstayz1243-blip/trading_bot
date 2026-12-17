@@ -69,7 +69,13 @@ class RecordingBroker:
         return None
 
 
-def decision(action=Action.BUY, quantity=2.0, price=100.0):
+def decision(
+    action=Action.BUY,
+    quantity=2.0,
+    price=100.0,
+    currency="EUR",
+    fx_rate_to_eur=None,
+):
     return TradingDecision(
         ticker="AAPL_US_EQ",
         action=action,
@@ -77,6 +83,8 @@ def decision(action=Action.BUY, quantity=2.0, price=100.0):
         reason="Testentscheidung",
         current_price=price,
         quantity=quantity,
+        price_currency=currency,
+        fx_rate_to_eur=fx_rate_to_eur,
     )
 
 
@@ -229,12 +237,22 @@ def test_kill_switch_check_error_fails_closed(tmp_path, guard, monkeypatch):
     assert broker.broker_calls == []
 
 
-def test_kill_switch_blocks_stop_loss_at_broker_call(tmp_path, guard):
+@pytest.mark.parametrize("via_env", [False, True])
+def test_kill_switch_lets_protective_stop_loss_through(
+    tmp_path, order_guard_factory, via_env
+):
+    """A kill switch set between the buy and its stop-loss must not leave
+    the position unprotected."""
+    environ = {KILL_SWITCH_ENV: "1"} if via_env else {}
+    guard = order_guard_factory(today=TODAY, environ=environ)
+    if not via_env:
+        guard.kill_switch_path.write_text("", encoding="utf-8")
     executor, broker = make_executor(tmp_path, guard)
     executor._update_pending_stage = Mock()
-    guard.kill_switch_path.write_text("", encoding="utf-8")
 
-    with pytest.raises(OrderGuardError):
+    # The fake broker never lists the new stop, so verification fails
+    # afterwards; what matters is that the stop order reached the broker.
+    with pytest.raises(Exception) as excinfo:
         executor._place_and_verify_stop(
             "AAPL_US_EQ",
             {
@@ -245,7 +263,98 @@ def test_kill_switch_blocks_stop_loss_at_broker_call(tmp_path, guard):
             },
         )
 
-    assert broker.broker_calls == []
+    assert not isinstance(excinfo.value, OrderGuardError)
+    assert [name for name, _ in broker.broker_calls] == ["place_stop_order"]
+    assert broker.broker_calls[0][1]["quantity"] == -2.0
+
+
+def test_kill_switch_after_buy_still_places_stop_loss(tmp_path, guard):
+    """Kill switch appears between the market buy and the stop-loss."""
+    position = {
+        "ticker": "AAPL_US_EQ",
+        "quantity": 2.0,
+        "averagePrice": 100.0,
+        "currentPrice": 100.0,
+    }
+    broker = RecordingBroker()
+    executor, broker = make_executor(tmp_path, guard, broker)
+    original_market_order = broker.place_market_order
+
+    def buy_then_stop(**kwargs):
+        result = original_market_order(**kwargs)
+        broker._positions = [position]
+        guard.kill_switch_path.write_text("", encoding="utf-8")
+        return result
+
+    broker.place_market_order = buy_then_stop
+
+    with pytest.raises(Exception) as excinfo:
+        executor.execute(decision())
+
+    assert not isinstance(excinfo.value, OrderGuardError)
+    assert [name for name, _ in broker.broker_calls] == [
+        "place_market_order",
+        "place_stop_order",
+    ]
+
+
+def test_kill_switch_still_blocks_buy_and_cancel_at_guard(guard):
+    guard.kill_switch_path.write_text("", encoding="utf-8")
+
+    for kind in ("market_buy", "market_sell", "order", "cancel"):
+        with pytest.raises(OrderGuardError, match="Kill-Switch"):
+            guard.check(
+                kind=kind,
+                ticker="AAPL_US_EQ",
+                quantity=1.0,
+                notional=10.0,
+                account_mode="demo",
+                reserve=False,
+                currency="EUR",
+            )
+
+    guard.check(
+        kind="stop_loss",
+        ticker="AAPL_US_EQ",
+        quantity=-1.0,
+        notional=None,
+        account_mode="demo",
+        reserve=False,
+    )
+
+
+def test_kill_switch_stop_loss_unreadable_switch_still_allowed(
+    guard, monkeypatch
+):
+    import execution.order_guards as order_guards
+
+    original_lstat = order_guards.os.lstat
+
+    def lstat(path):
+        if Path(path) == guard.kill_switch_path:
+            raise PermissionError("no access")
+        return original_lstat(path)
+
+    monkeypatch.setattr(order_guards.os, "lstat", lstat)
+
+    guard.check(
+        kind="stop_loss",
+        ticker="AAPL_US_EQ",
+        quantity=-1.0,
+        notional=None,
+        account_mode="demo",
+        reserve=False,
+    )
+    with pytest.raises(PermissionError):
+        guard.check(
+            kind="market_buy",
+            ticker="AAPL_US_EQ",
+            quantity=1.0,
+            notional=10.0,
+            account_mode="demo",
+            reserve=False,
+            currency="EUR",
+        )
 
 
 def test_kill_switch_appearing_mid_execution_blocks_broker_call(
@@ -436,6 +545,68 @@ def test_journal_that_is_a_directory_fails_closed(tmp_path, guard):
     assert broker.broker_calls == []
 
 
+def test_usd_order_is_converted_to_eur_for_the_daily_limit(tmp_path, guard):
+    # 6 x 100 USD = 600 USD; at 1.25 EUR/USD that is 750 EUR. With 300 EUR
+    # already used the EUR total (1050) exceeds the limit, the USD total
+    # (900) would not.
+    write_journal(guard, 300.0)
+    executor, broker = make_executor(tmp_path, guard)
+
+    with pytest.raises(OrderGuardError, match="Tageslimit"):
+        executor.execute(
+            decision(quantity=6.0, price=100.0, currency="USD", fx_rate_to_eur=1.25)
+        )
+
+    assert broker.broker_calls == []
+
+
+def test_usd_order_within_eur_limit_reaches_broker(tmp_path, guard):
+    # 15 x 100 USD = 1500 USD exceeds 1000 in USD, but at 0.6 EUR/USD it is
+    # only 900 EUR.
+    executor, broker = make_executor(tmp_path, guard)
+
+    with pytest.raises(Exception):
+        executor.execute(
+            decision(quantity=15.0, price=100.0, currency="USD", fx_rate_to_eur=0.6)
+        )
+
+    assert [name for name, _ in broker.broker_calls] == ["place_market_order"]
+    kwargs = broker.broker_calls[0][1]
+    assert kwargs["price_currency"] == "USD"
+    assert kwargs["fx_rate_to_eur"] == 0.6
+
+
+@pytest.mark.parametrize("currency", ["USD", None])
+def test_order_without_fx_rate_is_blocked(tmp_path, guard, currency):
+    executor, broker = make_executor(tmp_path, guard)
+
+    with pytest.raises(OrderGuardError, match="Wechselkurs|Währung"):
+        executor.execute(decision(quantity=1.0, price=10.0, currency=currency))
+
+    assert broker.broker_calls == []
+    assert not executor.state_path.exists()
+
+
+def test_notional_in_account_currency():
+    from execution.order_guards import OrderGuard
+
+    convert = OrderGuard.notional_in_account_currency
+    assert convert(100.0, "EUR", None) == 100.0
+    assert convert(100.0, "eur", 5.0) == 100.0  # EUR ignores any rate
+    assert convert(100.0, "USD", 0.9) == pytest.approx(90.0)
+    for currency, rate in (
+        ("USD", None),
+        ("USD", -1.0),
+        ("USD", True),
+        ("USD", float("inf")),
+        ("", 1.0),
+        ("EURO", 1.0),
+        (None, 1.0),
+    ):
+        with pytest.raises(OrderGuardError):
+            convert(100.0, currency, rate)
+
+
 def test_unknown_notional_blocks_order(tmp_path, guard):
     executor, broker = make_executor(tmp_path, guard)
 
@@ -454,6 +625,7 @@ def test_reservation_accumulates_per_day(tmp_path, guard):
             notional=400.0,
             account_mode="demo",
             reserve=True,
+            currency="EUR",
         )
 
     assert guard.used_notional(TODAY) == 800.0
@@ -465,6 +637,7 @@ def test_reservation_accumulates_per_day(tmp_path, guard):
             notional=300.0,
             account_mode="demo",
             reserve=True,
+            currency="EUR",
         )
     assert guard.used_notional(TODAY) == 800.0
 
@@ -481,6 +654,7 @@ def test_check_only_does_not_reserve(tmp_path, guard):
         notional=500.0,
         account_mode="demo",
         reserve=False,
+        currency="EUR",
     )
     assert not guard.journal_path(TODAY).exists()
 
@@ -498,6 +672,7 @@ def test_guard_errors_are_wrapped_and_block():
             notional=1.0,
             account_mode="demo",
             reserve=True,
+            currency="EUR",
         )
 
     with pytest.raises(OrderGuardError):
@@ -509,6 +684,7 @@ def test_guard_errors_are_wrapped_and_block():
             notional=1.0,
             account_mode="demo",
             reserve=True,
+            currency="EUR",
         )
 
 
@@ -561,20 +737,108 @@ def make_http_client(guard):
     return client
 
 
-def test_client_kill_switch_blocks_every_write_request(tmp_path, guard):
+def test_client_kill_switch_blocks_every_risk_increasing_write(tmp_path, guard):
     guard.kill_switch_path.write_text("", encoding="utf-8")
     client = make_http_client(guard)
 
-    with pytest.raises(OrderGuardError):
-        client.place_market_order("AAPL_US_EQ", 1.0, reference_price=100.0)
-    with pytest.raises(OrderGuardError):
-        client.place_stop_order("AAPL_US_EQ", -1.0, 95.0)
-    with pytest.raises(OrderGuardError):
+    with pytest.raises(OrderGuardError, match="Kill-Switch"):
+        client.place_market_order(
+            "AAPL_US_EQ", 1.0, reference_price=100.0, price_currency="EUR"
+        )
+    with pytest.raises(OrderGuardError, match="Kill-Switch"):
+        client.place_market_order(
+            "AAPL_US_EQ", -1.0, reference_price=100.0, price_currency="EUR"
+        )
+    with pytest.raises(OrderGuardError, match="Kill-Switch"):
         client.cancel_order(42)
-    with pytest.raises(OrderGuardError):
-        client.post("/equity/orders/limit", json={"quantity": 1}, notional=1.0)
+    with pytest.raises(OrderGuardError, match="Kill-Switch"):
+        client.post(
+            "/equity/orders/limit",
+            json={"quantity": 1},
+            notional=1.0,
+            notional_currency="EUR",
+        )
+    # A buying stop order is no protective stop-loss.
+    with pytest.raises(OrderGuardError, match="Kill-Switch"):
+        client.post("/equity/orders/stop", json={"quantity": 1.0})
 
     client.session.request.assert_not_called()
+
+
+def test_client_kill_switch_lets_protective_stop_loss_through(tmp_path, guard):
+    guard.kill_switch_path.write_text("", encoding="utf-8")
+    client = make_http_client(guard)
+
+    client.place_stop_order("AAPL_US_EQ", -1.0, 95.0)
+
+    assert client.session.request.call_count == 1
+    assert client.session.request.call_args.kwargs["url"].endswith(
+        "/equity/orders/stop"
+    )
+    # The stop-loss does not consume the daily budget.
+    assert guard.used_notional(TODAY) == 0.0
+
+
+def test_client_kill_switch_stop_loss_still_needs_confirmation(tmp_path, guard):
+    guard.kill_switch_path.write_text("", encoding="utf-8")
+    guard.confirmation_path.unlink()
+    client = make_http_client(guard)
+
+    with pytest.raises(OrderGuardError):
+        client.place_stop_order("AAPL_US_EQ", -1.0, 95.0)
+
+    client.session.request.assert_not_called()
+
+
+def test_client_usd_order_is_reserved_in_eur(tmp_path, guard):
+    client = make_http_client(guard)
+
+    # 10 x 100 USD at 0.9 EUR/USD = 900 EUR (1000 in USD would fit too,
+    # 1000 EUR would not); the journal counts EUR.
+    client.place_market_order(
+        "AAPL_US_EQ",
+        10.0,
+        reference_price=100.0,
+        price_currency="USD",
+        fx_rate_to_eur=0.9,
+    )
+    assert guard.used_notional(TODAY) == pytest.approx(900.0)
+    journal = json.loads(guard.journal_path(TODAY).read_text(encoding="utf-8"))
+    entry = journal["orders"][0]
+    assert entry["currency"] == "EUR"
+    assert entry["notional"] == pytest.approx(900.0)
+    assert entry["instrument_currency"] == "USD"
+    assert entry["instrument_notional"] == 1000.0
+    assert entry["fx_rate_to_eur"] == 0.9
+
+
+@pytest.mark.parametrize(
+    "currency, fx_rate",
+    [
+        ("USD", None),
+        ("USD", 0.0),
+        ("USD", float("nan")),
+        (None, None),
+        (None, 1.0),
+        ("UNKNOWN", 1.0),
+    ],
+)
+def test_client_order_without_eur_conversion_is_blocked(
+    tmp_path, guard, currency, fx_rate
+):
+    client = make_http_client(guard)
+
+    with pytest.raises(OrderGuardError, match="Wechselkurs|Währung"):
+        client.place_market_order(
+            "AAPL_US_EQ",
+            1.0,
+            reference_price=10.0,
+            price_currency=currency,
+            fx_rate_to_eur=fx_rate,
+        )
+
+    client.session.request.assert_not_called()
+    assert not guard.journal_path(TODAY).exists()
 
 
 def test_client_reads_are_not_blocked_by_kill_switch(tmp_path, guard):
@@ -601,7 +865,9 @@ def test_client_missing_confirmation_blocks(tmp_path, guard):
     client = make_http_client(guard)
 
     with pytest.raises(OrderGuardError):
-        client.place_market_order("AAPL_US_EQ", 1.0, reference_price=10.0)
+        client.place_market_order(
+            "AAPL_US_EQ", 1.0, reference_price=10.0, price_currency="EUR"
+        )
 
     client.session.request.assert_not_called()
 
@@ -618,11 +884,15 @@ def test_client_without_guard_is_blocked(tmp_path):
 def test_client_reserves_notional_before_sending(tmp_path, guard):
     client = make_http_client(guard)
 
-    client.place_market_order("AAPL_US_EQ", 6.0, reference_price=100.0)
+    client.place_market_order(
+        "AAPL_US_EQ", 6.0, reference_price=100.0, price_currency="EUR"
+    )
     assert guard.used_notional(TODAY) == 600.0
 
     with pytest.raises(OrderGuardError, match="Tageslimit"):
-        client.place_market_order("AAPL_US_EQ", -5.0, reference_price=100.0)
+        client.place_market_order(
+            "AAPL_US_EQ", -5.0, reference_price=100.0, price_currency="EUR"
+        )
 
     assert client.session.request.call_count == 1
 
@@ -637,7 +907,9 @@ def test_client_demo_lock_still_blocks_first(tmp_path, guard):
     client.demo_orders_enabled = False
 
     with pytest.raises(RuntimeError, match="Demo-Orderausführung"):
-        client.place_market_order("AAPL_US_EQ", 1.0, reference_price=10.0)
+        client.place_market_order(
+            "AAPL_US_EQ", 1.0, reference_price=10.0, price_currency="EUR"
+        )
 
     client.session.request.assert_not_called()
     assert not guard.journal_path(TODAY).exists()
