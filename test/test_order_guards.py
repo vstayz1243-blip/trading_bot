@@ -689,7 +689,7 @@ def test_guard_errors_are_wrapped_and_block():
 
 
 def test_settings_default_daily_limit_and_paths():
-    assert SETTINGS.daily_notional_limit == 1000.0
+    assert SETTINGS.daily_notional_limit == 2500.0
     assert Path(SETTINGS.kill_switch_path) == REPO_ROOT / "STOP_TRADING"
     assert Path(SETTINGS.live_confirmation_path) == (
         REPO_ROOT / "live_confirmation.json"

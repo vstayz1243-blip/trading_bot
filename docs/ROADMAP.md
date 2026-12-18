@@ -56,6 +56,12 @@ Danach: Der Wochen-Job ruft `summary --reconcile portfolio.json` auf und
 schreibt freitags neben der Wochenübersicht `reconcile-<Datum>.md`; das
 Ergebnis steht als Abschnitt „Abgleich“ in der Übersicht.
 
+**2026-12-18:** Limits festgehalten (Go-Live-Checkliste, Abschnitt 6):
+Portfolio-Limits und Positions-Cap bestätigt, Einzelaktien-Limits
+unverändert. Das Tageslimit ist von 1.000 € auf 2.500 € angehoben (eine
+größte Portfolio-Order pro Tag), weil es enger als das Orderlimit des
+Rebalancing-Bots war.
+
 ## Vorbereitung
 
 - [x] Neuen Branch von `main` anlegen (`claude/roadmap-next-stages`). Der Branch

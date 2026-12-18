@@ -29,7 +29,9 @@ class RuntimeSettings:
     kill_switch_path: str = str(REPO_ROOT / "STOP_TRADING")
     live_confirmation_path: str = str(REPO_ROOT / "live_confirmation.json")
     daily_notional_journal_dir: str = str(REPO_ROOT / "data" / "daily_notional")
-    daily_notional_limit: float = 1000.0
+    # One largest rebalancing order (PORTFOLIO_RISK_LIMITS.max_order_value)
+    # per day; decided 2026-12-18, see docs/GO_LIVE_CHECKLIST.md section 6.
+    daily_notional_limit: float = 2500.0
 
     def __post_init__(self) -> None:
         if (
