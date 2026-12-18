@@ -1557,6 +1557,17 @@ def build_summary_parser() -> argparse.ArgumentParser:
             "period (YYYY-MM-DD), e.g. reports/rebalance/weekly-summary-{date}.md."
         ),
     )
+    parser.add_argument(
+        "--reconcile",
+        type=Path,
+        metavar="PORTFOLIO",
+        help=(
+            "Also reconcile the same days for this portfolio file (see the "
+            "reconcile command): the result is added to the summary, and with "
+            "--out the details go to reconcile-{date}.md next to it. The exit "
+            "code is 1 when the reconciliation fails."
+        ),
+    )
     return parser
 
 
@@ -1575,11 +1586,56 @@ def run_summary_cli(args: argparse.Namespace, today: date | None = None) -> str:
 
     summary = summarize_reports(args.report_dir, args.days, today)
     markdown = render_markdown(summary)
+    args.reconcile_failed = False
+    args.reconcile_out = None
+    if getattr(args, "reconcile", None) is not None:
+        section, args.reconcile_failed, args.reconcile_out = _summary_reconciliation(
+            args, summary.end
+        )
+        markdown += section
     if args.out is not None:
         args.out = resolve_summary_out(args.out, summary.end)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(markdown, encoding="utf-8")
     return markdown
+
+
+def _summary_reconciliation(args: argparse.Namespace, end: date):
+    """Reconcile the summary's days; return (Markdown section, failed, path).
+
+    A reconciliation that cannot run is reported in the section and counts
+    as failed; the summary itself is still written.
+    """
+    from backtesting.portfolio_file import load_portfolio_file
+    from backtesting.reconcile import reconcile_reports
+    from backtesting.reconcile import render_markdown as render_reconciliation
+
+    lines = ["", "## Abgleich (reconcile)", ""]
+    try:
+        portfolio = load_portfolio_file(args.reconcile)
+        result = reconcile_reports(portfolio, today=end, days=args.days)
+    except (OSError, ValueError, TypeError) as exc:
+        lines.append(f"Abgleich nicht möglich: {exc}")
+        return "\n".join(lines) + "\n", True, None
+    path = None
+    if args.out is not None:
+        path = resolve_summary_out(args.out.parent / "reconcile-{date}.md", end)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(render_reconciliation(result), encoding="utf-8")
+    exact = sum(day.recomputation == "exact" for day in result.days)
+    approximate = sum(day.recomputation == "approximate" for day in result.days)
+    failed_days = [day.day.isoformat() for day in result.days if day.failed]
+    lines.append(
+        f"{len(result.days)} Plan/Pläne: {exact} exakt, {approximate} als Näherung "
+        "nachgerechnet."
+    )
+    lines.append(
+        "Ergebnis: "
+        + (f"FEHLER an {', '.join(failed_days)}." if failed_days else "keine Fehler.")
+    )
+    if path is not None:
+        lines.append(f"Details: `{path.name}`")
+    return "\n".join(lines) + "\n", result.failed, path
 
 
 def build_reconcile_parser() -> argparse.ArgumentParser:
@@ -2227,7 +2283,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(markdown, end="")
         if summary_args.out is not None:
             print(f"Summary written: {summary_args.out}")
-        return 0
+        if summary_args.reconcile_out is not None:
+            print(f"Reconciliation written: {summary_args.reconcile_out}")
+        return 1 if summary_args.reconcile_failed else 0
 
     if arguments and arguments[0] == RECONCILE_COMMAND:
         reconcile_parser = build_reconcile_parser()
