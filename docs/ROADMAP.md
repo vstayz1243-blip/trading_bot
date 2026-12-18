@@ -1,6 +1,8 @@
-# Roadmap: Backtesting
+# Roadmap
 
-Stand: 2026-12-09, nach dem Merge von PR #3 (`9d07708` auf `main`).
+Stand: 2026-12-18, nach dem Merge von PR #21 (`33a06e0` auf `main`).
+Begonnen als Backtesting-Roadmap; seit Stage 8 auch Rebalancing-Bot und
+Dry-Run-Betrieb.
 
 ## Ausgangslage
 
@@ -30,6 +32,19 @@ Stage 6 (Not-Stop) und Stage 7 (Rebalancing-Report), PR offen.
 
 **2026-12-14:** Stage 4 (Momentum-Rotation) als reine Forschung umgesetzt
 und ausgewertet; nicht an Bot oder Ausführung angeschlossen.
+
+**2026-12-11 bis 2026-12-18:** Dry-Run-Betrieb läuft. Der launchd-Job
+`com.tradingbot.rebalance` plant werktags um 22:30 aus dem
+Trading-212-Bestand (nur lesend) mit 500 € Sparrate im Monat; alle Läufe
+erfolgreich, ein Wiederholungsversuch am 16.12. (Yahoo ohne EXSA-Kurse).
+Seit 18.12. schreibt `com.tradingbot.weekly-summary` freitags um 23:30 die
+Wochenübersicht, und die Portfolio-Datei nutzt `"min_order": 25` und
+`"buys": "most_underweight"` wie die Vorlage. Damit beginnt die
+Beobachtungsphase der Go-Live-Checkliste.
+
+**2026-12-18:** Aufräumen: tote Dateien entfernt (`execution/__ini__.py`,
+`code_review.txt`, alte Ollama-Client-Kopie, doppelte Skripte), manuelle
+Prüfskripte aus dem Root und aus `test/` nach `scripts/manual/` verschoben.
 
 ## Vorbereitung
 
