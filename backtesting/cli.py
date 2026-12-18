@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import asyncio
 import json
 import math
@@ -76,6 +77,7 @@ BOOTSTRAP_COMMAND = "bootstrap"
 REBALANCE_COMMAND = "rebalance"
 REFRESH_COMMAND = "refresh"
 SUMMARY_COMMAND = "summary"
+RECONCILE_COMMAND = "reconcile"
 SUMMARY_DATE_PLACEHOLDER = "{date}"
 MOMENTUM_COMMAND = "momentum"
 MAX_MOMENTUM_CONFIGS = 12
@@ -1441,7 +1443,9 @@ def run_refresh(
 
     Returns (report path, plan). Snapshots are downloaded with OHLC repair
     into ``portfolio.data_dir``; the verified plan is written to
-    ``portfolio.report_dir/rebalance-<last close>.json``.
+    ``portfolio.report_dir/rebalance-<last close>.json``. A copy of the
+    snapshots the plan used goes to ``report_dir/snapshots/<last close>/``
+    (``archive_snapshots``), so the plan can later be recomputed exactly.
     """
     import argparse as _argparse
 
@@ -1477,6 +1481,7 @@ def run_refresh(
         holdings_loader() if holdings_loader is not None
         else load_holdings_file(portfolio.holdings_file)
     )
+    invest_cash = portfolio.invest_cash if invest_cash is None else invest_cash
     plan = build_rebalance_plan(
         {ticker: snapshot.bars for ticker, snapshot in snapshots.items()},
         holdings,
@@ -1486,7 +1491,7 @@ def run_refresh(
         portfolio.tax_config,
         now=clock(),
         contribution=contribution,
-        invest_cash=portfolio.invest_cash if invest_cash is None else invest_cash,
+        invest_cash=invest_cash,
     )
     report_path = portfolio.report_dir / f"rebalance-{plan.as_of.date().isoformat()}.json"
     save_rebalance_report(
@@ -1498,8 +1503,36 @@ def run_refresh(
         backtest_config=portfolio.backtest_config,
         tax_config=portfolio.tax_config,
         generated_at=clock(),
+        invest_cash=invest_cash,
     )
+    from backtesting.reconcile import SNAPSHOT_ARCHIVE
+
+    # Best effort: the plan is already written; a missing archive only makes
+    # a later reconciliation of this day approximate.
+    try:
+        archive_snapshots(
+            portfolio.report_dir / SNAPSHOT_ARCHIVE / plan.as_of.date().isoformat(),
+            [portfolio.snapshot_path(ticker) for ticker in portfolio.tickers],
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Snapshot archive not written: %s", exc)
     return report_path, plan
+
+
+def archive_snapshots(target_dir: Path, paths) -> Path:
+    """Copy snapshot files into ``target_dir`` (written atomically).
+
+    A rerun for the same price date replaces the copies, like it replaces
+    the plan report of that date.
+    """
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for path in paths:
+        path = Path(path)
+        tmp = target_dir / f"{path.name}.tmp"
+        tmp.write_bytes(path.read_bytes())
+        tmp.replace(target_dir / path.name)
+    return target_dir
 
 
 def build_summary_parser() -> argparse.ArgumentParser:
@@ -1547,6 +1580,46 @@ def run_summary_cli(args: argparse.Namespace, today: date | None = None) -> str:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(markdown, encoding="utf-8")
     return markdown
+
+
+def build_reconcile_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backtesting.cli reconcile",
+        description=(
+            "Recompute the rebalancing plans of the last days from their "
+            "reports and compare them, and the risk limits, with the dry-run "
+            "journals. Read-only: no network, no credentials, no order. "
+            "Exits with 1 when an exact recomputation or the limits differ."
+        ),
+    )
+    parser.add_argument(
+        "--portfolio", type=Path, required=True,
+        help="Portfolio file; its report_dir and data_dir are reconciled.",
+    )
+    parser.add_argument("--days", type=int, default=30, help="Days to reconcile (default 30).")
+    parser.add_argument(
+        "--out", type=Path,
+        help=(
+            "Also write the Markdown to this file; "
+            f"{SUMMARY_DATE_PLACEHOLDER} becomes the last day (YYYY-MM-DD)."
+        ),
+    )
+    return parser
+
+
+def run_reconcile_cli(args: argparse.Namespace, today: date | None = None):
+    """Reconcile ``args.portfolio``; return (Markdown, failed)."""
+    from backtesting.portfolio_file import load_portfolio_file
+    from backtesting.reconcile import reconcile_reports, render_markdown
+
+    portfolio = load_portfolio_file(args.portfolio)
+    result = reconcile_reports(portfolio, today=today or date.today(), days=args.days)
+    markdown = render_markdown(result)
+    if args.out is not None:
+        args.out = resolve_summary_out(args.out, result.end)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(markdown, encoding="utf-8")
+    return markdown, result.failed
 
 
 def format_rebalance(plan) -> str:
@@ -2155,6 +2228,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if summary_args.out is not None:
             print(f"Summary written: {summary_args.out}")
         return 0
+
+    if arguments and arguments[0] == RECONCILE_COMMAND:
+        reconcile_parser = build_reconcile_parser()
+        reconcile_args = reconcile_parser.parse_args(arguments[1:])
+        try:
+            markdown, failed = run_reconcile_cli(reconcile_args)
+        except (OSError, ValueError, TypeError) as exc:
+            reconcile_parser.error(str(exc))
+        print(markdown, end="")
+        if reconcile_args.out is not None:
+            print(f"Reconciliation written: {reconcile_args.out}")
+        return 1 if failed else 0
 
     if arguments and arguments[0] == REBALANCE_COMMAND:
         rebalance_parser = build_rebalance_parser()

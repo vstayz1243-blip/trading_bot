@@ -518,8 +518,12 @@ def save_rebalance_report(
     backtest_config: BacktestConfig,
     tax_config: TaxConfig | None = None,
     generated_at: datetime | None = None,
+    invest_cash: bool | None = None,
 ) -> Path:
-    """Persist a read-only rebalancing plan; no order is submitted."""
+    """Persist a read-only rebalancing plan; no order is submitted.
+
+    ``invest_cash`` (if given) is recorded so the plan can be recomputed.
+    """
     if not isinstance(plan, RebalancePlan):
         raise TypeError("plan must be a RebalancePlan.")
     assets = [row.asset for row in plan.rows]
@@ -608,6 +612,8 @@ def save_rebalance_report(
         "contribution": plan.contribution,
         "cash_after": plan.cash_after,
     }
+    if invest_cash is not None:
+        payload["invest_cash"] = bool(invest_cash)
     document = {**payload, "checksum_sha256": _checksum(payload)}
     return _write_text(path, _canonical_json(document) + "\n")
 
