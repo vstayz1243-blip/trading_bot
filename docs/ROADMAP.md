@@ -52,6 +52,9 @@ Lauf archiviert seine Kurse unter `reports/rebalance/snapshots/<Kurstag>/`;
 nach (nur Kurse bis zum Kurstag) und vergleicht Plan, Limits und Journal.
 Erster Lauf über 11.–17.12.: keine Abweichung (17.12. exakt, davor
 Näherung, weil die Kurse vor dem Archiv überschrieben wurden).
+Danach: Der Wochen-Job ruft `summary --reconcile portfolio.json` auf und
+schreibt freitags neben der Wochenübersicht `reconcile-<Datum>.md`; das
+Ergebnis steht als Abschnitt „Abgleich“ in der Übersicht.
 
 **2026-12-18:** Limits festgehalten (Go-Live-Checkliste, Abschnitt 6):
 Portfolio-Limits und Positions-Cap bestätigt, Einzelaktien-Limits

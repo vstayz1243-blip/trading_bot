@@ -321,3 +321,43 @@ def test_a_failing_archive_does_not_fail_the_refresh(portfolio, monkeypatch, cap
 
     assert report_path.exists()
     assert "Snapshot archive not written" in caplog.text
+
+
+def test_summary_with_reconcile_adds_the_result_and_writes_the_details(portfolio, tmp_path, capsys):
+    report_path, plan = refresh(portfolio)
+    journal_path = write_journal(report_path, plan)
+    out = tmp_path / "weekly" / "weekly-summary-{date}.md"
+    args = [
+        "summary", "--report-dir", str(portfolio.report_dir), "--days", "3650",
+        "--out", str(out), "--reconcile", str(tmp_path / "portfolio.json"),
+    ]
+
+    assert main(args) == 0
+    printed = capsys.readouterr().out
+    assert "## Abgleich (reconcile)" in printed
+    assert "1 Plan/Pläne: 1 exakt, 0 als Näherung nachgerechnet." in printed
+    assert "Ergebnis: keine Fehler." in printed
+    [details] = (tmp_path / "weekly").glob("reconcile-*.md")
+    [summary] = (tmp_path / "weekly").glob("weekly-summary-*.md")
+    assert f"Details: `{details.name}`" in summary.read_text()
+    assert "# Abgleich: Dry-Run-Journale" in details.read_text()
+
+    journal = json.loads(journal_path.read_text())
+    journal["orders_submitted"] = True
+    journal_path.write_text(json.dumps(journal))
+    assert main(args) == 1
+    assert f"FEHLER an {AS_OF}." in summary.read_text()  # still written
+
+
+def test_summary_still_written_when_the_reconciliation_cannot_run(portfolio, tmp_path, capsys):
+    refresh(portfolio)
+    out = tmp_path / "weekly-summary.md"
+
+    code = main([
+        "summary", "--report-dir", str(portfolio.report_dir), "--days", "3650",
+        "--out", str(out), "--reconcile", str(tmp_path / "missing.json"),
+    ])
+
+    assert code == 1
+    assert "Abgleich nicht möglich" in out.read_text()
+    assert "Reconciliation written" not in capsys.readouterr().out

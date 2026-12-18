@@ -733,7 +733,12 @@ Weekly run on macOS (not installed by default): `scripts/summary_launchd.sh`
 is a launchd template like `scripts/rebalance_launchd.sh`. It runs the
 summary above with `--days 7` and
 `--out reports/rebalance/weekly-summary-{date}.md` on Fridays at 23:00,
-after the daily 22:30 run (`--time HH:MM` changes it):
+after the daily 22:30 run (`--time HH:MM` changes it). When `portfolio.json`
+exists (`--portfolio FILE` names another one, `--no-reconcile` leaves it
+out), the job adds `--reconcile portfolio.json`: the same seven days are
+reconciled (see below), the result is added to the summary as a section
+"Abgleich", and the details go to `reports/rebalance/reconcile-{date}.md`.
+A failed reconciliation still writes the summary, but exits with 1:
 
 ```bash
 scripts/summary_launchd.sh --print      # show the plist, change nothing
@@ -774,7 +779,9 @@ dry-run journal of the same price date.
   from before the limit type was recorded are skipped with a note.
 
 A difference above 1 EUR or 0.5 % (the larger) in an exact recomputation or
-in the limits, or a problem with the evidence, makes the exit code 1. The
+in the limits, or a problem with the evidence, makes the exit code 1.
+`summary --reconcile portfolio.json` runs the same check for the summary's
+days and adds its result to the summary (the weekly job does this). The
 command reads files only: no network, no credentials, no order. Settings the
 report does not record (Vorabpauschale, base rates, non-funds, and
 `invest_cash` in reports before 2026-12-18) come from the portfolio file.
