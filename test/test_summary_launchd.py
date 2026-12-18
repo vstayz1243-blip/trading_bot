@@ -11,11 +11,14 @@ CLI = Path("backtesting/cli.py").resolve()
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
 
-def fake_repo(tmp_path, summary=True, venv=True, report_dir=True):
+def fake_repo(tmp_path, summary=True, venv=True, report_dir=True, reconcile=False, portfolio=False):
     (tmp_path / "backtesting").mkdir()
-    (tmp_path / "backtesting" / "cli.py").write_text(
-        'SUMMARY_COMMAND = "summary"\nSUMMARY_DATE_PLACEHOLDER = "{date}"\n' if summary else "old"
-    )
+    cli = 'SUMMARY_COMMAND = "summary"\nSUMMARY_DATE_PLACEHOLDER = "{date}"\n' if summary else "old"
+    if reconcile:
+        cli += 'RECONCILE_COMMAND = "reconcile"\n'
+    (tmp_path / "backtesting" / "cli.py").write_text(cli)
+    if portfolio:
+        (tmp_path / "portfolio.json").write_text("{}")
     if venv:
         bin_dir = tmp_path / ".venv" / "bin"
         bin_dir.mkdir(parents=True)
@@ -103,3 +106,59 @@ def test_print_escapes_xml_characters_in_the_path(tmp_path):
     plist = plistlib.loads(result.stdout.encode())
     assert plist["WorkingDirectory"] == str(repo.resolve())
     assert plist["ProgramArguments"][0] == f"{repo.resolve()}/.venv/bin/python"
+
+
+SUMMARY_ARGS = [
+    "-m", "backtesting.cli", "summary",
+    "--report-dir", "reports/rebalance",
+    "--days", "7",
+    "--out", "reports/rebalance/weekly-summary-{date}.md",
+]
+
+
+def test_the_job_also_reconciles_when_the_portfolio_file_exists(tmp_path):
+    repo = fake_repo(tmp_path, reconcile=True, portfolio=True)
+
+    result = run("--print", "--repo", str(repo))
+
+    assert result.returncode == 0, result.stderr
+    plist = plistlib.loads(result.stdout.encode())
+    assert plist["ProgramArguments"] == [
+        f"{repo.resolve()}/.venv/bin/python", *SUMMARY_ARGS, "--reconcile", "portfolio.json",
+    ]
+
+
+def test_a_given_portfolio_path_is_used(tmp_path):
+    repo = fake_repo(tmp_path, reconcile=True)
+    (repo / "config").mkdir()
+    (repo / "config" / "mine.json").write_text("{}")
+
+    result = run("--print", "--repo", str(repo), "--portfolio", "config/mine.json")
+
+    assert result.returncode == 0, result.stderr
+    assert plistlib.loads(result.stdout.encode())["ProgramArguments"][-2:] == [
+        "--reconcile", "config/mine.json",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "args", "note"),
+    [
+        ({"reconcile": True, "portfolio": True}, ("--no-reconcile",), None),
+        ({"reconcile": True, "portfolio": False}, (), "does not exist"),
+        ({"reconcile": False, "portfolio": True}, (), "no reconcile command"),
+    ],
+)
+def test_without_reconcile_the_job_writes_the_summary_only(tmp_path, kwargs, args, note):
+    repo = fake_repo(tmp_path, **kwargs)
+
+    result = run("--print", "--repo", str(repo), *args)
+
+    assert result.returncode == 0, result.stderr
+    assert plistlib.loads(result.stdout.encode())["ProgramArguments"][1:] == SUMMARY_ARGS
+    if note:
+        assert note in result.stderr
+
+
+def test_the_real_cli_has_the_reconcile_line_the_script_checks_for():
+    assert 'RECONCILE_COMMAND = "reconcile"' in CLI.read_text(encoding="utf-8")
