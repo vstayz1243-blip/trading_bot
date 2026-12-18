@@ -21,7 +21,7 @@ zusätzlich; keine bestehende Prüfung wurde entfernt oder gelockert.
    Portfolio-Limits des Rebalancing-Bots).
 6. **Kill-Switch** (neu).
 7. **Einmalige Go-Live-Bestätigung** (neu).
-8. **Tageslimit für das Ordervolumen** (neu, Standard 1.000 €).
+8. **Tageslimit für das Ordervolumen** (neu, Standard 2.500 €).
 
 Die Sperren 6–8 werden über `execution.order_guards.guard_order_submission`
 geprüft, und zwar unmittelbar vor jedem Broker-Aufruf:
@@ -95,7 +95,8 @@ bleibt gesperrt.
 
 ## 4. Tageslimit für das Ordervolumen
 
-- Standard: 1.000 € pro Kalendertag (lokale Zeit), konfigurierbar über
+- Standard: 2.500 € pro Kalendertag (lokale Zeit; bis 18.12.2026: 1.000 €),
+  konfigurierbar über
   `SETTINGS.daily_notional_limit`. Das Limit gilt in Kontowährung **EUR**.
 - Journal: eine Datei pro Tag unter `data/daily_notional/YYYY-MM-DD.json`
   (git-ignoriert). Das Volumen wird **vor** dem Broker-Aufruf reserviert,
@@ -134,8 +135,10 @@ Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
 - [x] Ordervolumen des Tageslimits in EUR (inkl. Wechselkurs) statt in
       Instrumentenwährung berechnet. Offen: Der Kurs ist ein Tages-Schluss-
       kurs von Yahoo (kein Echtzeitkurs).
-- [ ] Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`, Portfolio-Limits,
-      Tageslimit) bewusst festgelegt und schriftlich begründet.
+- [x] Limits (`MAX_ORDER_VALUE`, `MAX_POSITION_VALUE`, Portfolio-Limits,
+      Tageslimit) bewusst festgelegt und schriftlich begründet (Abschnitt 6,
+      Stand 18.12.2026). Die Einzelaktien-Limits gelten nur für den
+      LLM-Modus; soll er live gehen, brauchen sie eine eigene Begründung.
 - [ ] Kill-Switch manuell getestet (Datei und Umgebungsvariable) – Order
       wird blockiert, Lesezugriffe funktionieren.
 - [ ] Reconciliation-Ablauf (`reconcile_pending_execution`) geübt; Umgang mit
@@ -157,3 +160,76 @@ Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
   irgendeinen Limitwert.
 - Sie erstellt keine `live_confirmation.json` und keine `STOP_TRADING`-Datei.
 - Sie sendet keine Orders; alle Tests nutzen Mocks/Fakes.
+
+## 6. Festgelegte Limits
+
+Stand 2026-12-18. Dieser Abschnitt hält fest, welche Werte gelten und
+warum; geändert wurde dabei nur das Tageslimit (1.000 € → 2.500 €). Jede Änderung
+braucht Daniels ausdrückliche Freigabe und danach eine neue
+Go-Live-Bestätigung (die Datei hält die Limits fest).
+
+### Rebalancing-Bot: `PORTFOLIO_RISK_LIMITS` (`config/risk_limits.py`)
+
+| Grenze | Wert | Wirksam bei 4.941 € Depot | Wirksam bei 30.000 € |
+|---|---|---|---|
+| Order | 20 % des Depotwerts, höchstens 2.500 € | 988 € | 2.500 € |
+| Position | Zielgewicht + 5 Punkte, höchstens 5.000 € | 1.071 € | 5.000 € |
+
+- **Entschieden:** am 14.12.2026 (Option c in
+  `docs/proposals/risk-limits-2026-12-14.md`), umgesetzt in PR #16.
+- **Warum Prozent:** Die Limits wachsen mit dem Depot. Ein Orderlimit über
+  dem größten Zielgewicht (20 % > 16,67 %) baut ein Depot aus Cash in einem
+  Lauf auf; Ziel + 5 Punkte liegt über Ziel + Band (3 Punkte), kürzt also
+  nur, was die Regel ohnehin nicht planen würde.
+- **Warum feste Deckel:** Ein falsch berechneter Depotwert (falscher
+  Bestand, Kursspitze) darf die Limits nicht aufblähen; mehr als 2.500 € je
+  Order sind nie möglich. Käufe sind zusätzlich durch das vorhandene Cash
+  begrenzt, Verkäufe durch den Bestand.
+- **Positions-Cap 5.000 €** (Variante A, entschieden 17.12.2026): bleibt.
+  Er liegt ab etwa 30.000 € Depotwert unter dem Zielwert je Titel. Ab etwa
+  25.400 € warnen Log, Journal (`"position_cap_warning"`) und
+  Wochenübersicht; dann wird mit echten Zahlen neu entschieden.
+- Bei veralteten Kursen oder unbrauchbarem Depotwert blockiert der Bot jede
+  Order. Eine von den Limits unter `min_order` gekürzte Order wird verworfen.
+
+### LLM-Modus mit Einzelaktien: `RISK_LIMITS` (`config/risk_limits.py`)
+
+| Grenze | Wert |
+|---|---|
+| `MAX_ORDER_VALUE` | 500 € |
+| `MAX_POSITION_VALUE` | 1.000 € |
+| `MIN_CONFIDENCE` | 0,65 |
+
+- Unverändert seit Projektbeginn. Sie gelten für `bot/trading_bot.py`,
+  `services/order_sizing.py` und `--live-risk-limits` der Backtest-CLI,
+  nicht für den Rebalancing-Bot.
+- Keine neue Entscheidung: Soll der LLM-Modus selbst jemals live gehen,
+  brauchen diese Werte eine eigene Begründung.
+
+### Tageslimit: `SETTINGS.daily_notional_limit` (`config/settings.py`)
+
+**2.500 € pro Kalendertag** über alle Markt-Käufe und -Verkäufe;
+Stop-Loss-Verkäufe zählen nicht. Eine Order, die das Restbudget
+übersteigt, wird ganz blockiert (nicht gekürzt).
+
+- **Entschieden:** am 18.12.2026 von Daniel, angehoben von 1.000 €.
+- **Warum 2.500 €:** genau eine größte Order des Rebalancing-Bots
+  (`PORTFOLIO_RISK_LIMITS.max_order_value`) pro Tag. Mit 1.000 € wäre jede
+  Portfolio-Order über 1.000 € an jedem Tag blockiert worden; das
+  Tageslimit war enger als das Orderlimit.
+- **Was es begrenzt:** Selbst bei einem Fehler in Plan oder Bestand werden
+  an einem Tag höchstens 2.500 € umgesetzt, egal wie viele Orders oder Läufe.
+
+Zusammenspiel mit dem Rebalancing-Bot, falls seine Orders später über den
+Order-Guard laufen (heute schreibt er nur Journale):
+
+| Fall | Volumen | Mit 2.500 €/Tag |
+|---|---|---|
+| Monatliche Sparrate 500 € | 500 € | 1 Lauf |
+| Aufbau des heutigen Depots aus Cash (6 × 823 €) | 4.941 € | 2 Läufe (3 Orders je Tag) |
+| Größte einzelne Portfolio-Order | 2.500 € | 1 Lauf |
+| Drift-Korrektur bei 25.000 € Depot (z. B. 1.500 € Verkauf + 1.500 € Kauf) | 3.000 € | 2 Läufe |
+
+Eine vorhandene Go-Live-Bestätigung (`live_confirmation.json`) hält die
+Limits fest und passt nach dieser Änderung nicht mehr; sie muss gelöscht
+und neu erstellt werden.

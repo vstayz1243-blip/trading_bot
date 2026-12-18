@@ -53,6 +53,12 @@ nach (nur Kurse bis zum Kurstag) und vergleicht Plan, Limits und Journal.
 Erster Lauf über 11.–17.12.: keine Abweichung (17.12. exakt, davor
 Näherung, weil die Kurse vor dem Archiv überschrieben wurden).
 
+**2026-12-18:** Limits festgehalten (Go-Live-Checkliste, Abschnitt 6):
+Portfolio-Limits und Positions-Cap bestätigt, Einzelaktien-Limits
+unverändert. Das Tageslimit ist von 1.000 € auf 2.500 € angehoben (eine
+größte Portfolio-Order pro Tag), weil es enger als das Orderlimit des
+Rebalancing-Bots war.
+
 ## Vorbereitung
 
 - [x] Neuen Branch von `main` anlegen (`claude/roadmap-next-stages`). Der Branch
