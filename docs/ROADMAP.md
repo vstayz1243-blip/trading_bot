@@ -46,6 +46,13 @@ Beobachtungsphase der Go-Live-Checkliste.
 `code_review.txt`, alte Ollama-Client-Kopie, doppelte Skripte), manuelle
 Prüfskripte aus dem Root und aus `test/` nach `scripts/manual/` verschoben.
 
+**2026-12-18:** Abgleich Journal gegen Nachrechnung (`reconcile`): Jeder
+Lauf archiviert seine Kurse unter `reports/rebalance/snapshots/<Kurstag>/`;
+`python -m backtesting.cli reconcile` rechnet jeden Plan aus seinem Bericht
+nach (nur Kurse bis zum Kurstag) und vergleicht Plan, Limits und Journal.
+Erster Lauf über 11.–17.12.: keine Abweichung (17.12. exakt, davor
+Näherung, weil die Kurse vor dem Archiv überschrieben wurden).
+
 ## Vorbereitung
 
 - [x] Neuen Branch von `main` anlegen (`claude/roadmap-next-stages`). Der Branch

@@ -125,7 +125,11 @@ Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
 
 - [ ] Strategie über einen ausreichend langen Zeitraum im Dry-Run beobachtet;
       Journal und Backtests (ohne Look-ahead, mit Gebühren und Slippage)
-      stimmen plausibel überein.
+      stimmen plausibel überein. Nachweis:
+      `.venv/bin/python -m backtesting.cli reconcile --portfolio portfolio.json --days 30`
+      rechnet jeden Plan aus seinem Bericht nach (nur Kurse bis zum Kurstag)
+      und prüft die Journale gegen die Limits; Exit-Code 0 und „keine
+      Fehler“. Exakt ab dem 18.12.2026 (Kursarchiv), davor Näherung.
 - [ ] Komplette Testsuite grün: `.venv/bin/python -m pytest -q`.
 - [x] Ordervolumen des Tageslimits in EUR (inkl. Wechselkurs) statt in
       Instrumentenwährung berechnet. Offen: Der Kurs ist ein Tages-Schluss-

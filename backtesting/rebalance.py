@@ -611,6 +611,14 @@ def load_holdings_file(path: str | Path) -> Holdings:
         raise ValueError(f"Cannot read holdings file {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("The holdings file must contain a JSON object.")
+    try:
+        return holdings_from_dict(data)
+    except ValueError as exc:
+        raise ValueError(f"Invalid holdings file {path}: {exc}") from exc
+
+
+def holdings_from_dict(data: Mapping[str, object]) -> Holdings:
+    """Holdings from the JSON object of a holdings file or a plan report."""
 
     def day(value):
         return None if value in (None, "") else date.fromisoformat(value)
@@ -637,4 +645,4 @@ def load_holdings_file(path: str | Path) -> Holdings:
             tax_year=data.get("tax_year"),
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"Invalid holdings file {path}: {exc}") from exc
+        raise ValueError(str(exc)) from exc

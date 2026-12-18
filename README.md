@@ -747,6 +747,39 @@ refuses a checkout without the summary command or `.venv`, and only notes a
 missing `reports/rebalance`. Console output goes to
 `reports/launchd-weekly-summary.log`. The job is read-only like `summary`.
 
+### Reconciling journals with the plans (read-only)
+
+`reconcile` checks the dry-run operation: for every plan report of the last
+days it recomputes the plan and compares it, and the risk limits, with the
+dry-run journal of the same price date.
+
+```bash
+.venv/bin/python -m backtesting.cli reconcile --portfolio portfolio.json --days 30 \
+    --out reports/rebalance/reconcile-{date}.md
+```
+
+- **Evidence:** the plan report's checksum, and a journal with the same
+  price date that is marked `dry_run`, submitted no order and names this
+  plan.
+- **Plan:** `build_rebalance_plan` again from the report's own holdings,
+  weights, rule, costs and tax settings, on prices up to the price date
+  only (no look-ahead). The prices come from the snapshot archive that
+  every refresh writes to `report_dir/snapshots/<price date>/`; when their
+  checksum matches the report, the recomputation is exact. Without a
+  matching archive it falls back to the current snapshots cut at the price
+  date: an approximation, since adjusted prices change afterwards
+  (dividends). Its differences are reported but do not fail the check.
+- **Limits:** the limits recorded in the journal applied to the report's
+  plan again, compared with the journal's orders and statuses. Journals
+  from before the limit type was recorded are skipped with a note.
+
+A difference above 1 EUR or 0.5 % (the larger) in an exact recomputation or
+in the limits, or a problem with the evidence, makes the exit code 1. The
+command reads files only: no network, no credentials, no order. Settings the
+report does not record (Vorabpauschale, base rates, non-funds, and
+`invest_cash` in reports before 2026-12-18) come from the portfolio file.
+The archive takes about 0.5 MB per run.
+
 ### Signal report (read-only)
 
 `signals` evaluates the portfolio backtest's decision rule at the last bar
