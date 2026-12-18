@@ -62,6 +62,11 @@ unverändert. Das Tageslimit ist von 1.000 € auf 2.500 € angehoben (eine
 größte Portfolio-Order pro Tag), weil es enger als das Orderlimit des
 Rebalancing-Bots war.
 
+**2026-12-18:** Kill-Switch manuell getestet (Datei und Umgebungsvariable,
+mit simuliertem Broker): Kauf, Verkauf und Storno werden blockiert,
+schützende Stop-Loss-Verkäufe kommen am Kill-Switch vorbei, Lesezugriffe
+gehen weiter raus. Wiederholbar mit `scripts/manual/check_kill_switch.py`.
+
 ## Vorbereitung
 
 - [x] Neuen Branch von `main` anlegen (`claude/roadmap-next-stages`). Der Branch
