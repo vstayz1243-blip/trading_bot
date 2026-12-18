@@ -72,6 +72,29 @@ export TRADING_BOT_STOP=1
 - Aufheben: `rm STOP_TRADING` bzw. `unset TRADING_BOT_STOP` – erst nach
   geklärter Ursache.
 
+**Manueller Test vom 18.12.2026** (`scripts/manual/check_kill_switch.py`,
+echte `SETTINGS`-Pfade und Umgebung; die HTTP-Sitzung ist simuliert, es
+wurden keine Zugangsdaten gelesen und keine Order gesendet; ohne
+Go-Live-Bestätigung, wie im Dry-Run-Betrieb):
+
+| Zustand | Kauf, Verkauf, sonstige Order, Storno | Stop-Loss | Lesen (GET) |
+|---|---|---|---|
+| kein Kill-Switch | blockiert: keine Go-Live-Bestätigung | blockiert: keine Go-Live-Bestätigung | gesendet |
+| Datei `STOP_TRADING` | blockiert: **Kill-Switch** | am Kill-Switch vorbei (Log), dann blockiert: keine Go-Live-Bestätigung | gesendet |
+| `TRADING_BOT_STOP=1` bzw. `ja` | blockiert: **Kill-Switch** | wie bei der Datei | gesendet |
+| `TRADING_BOT_STOP=0` bzw. leer | wie ohne Kill-Switch | wie ohne Kill-Switch | gesendet |
+
+Dass der Client den Guard vor jedem schreibenden Request prüft und ihn bei
+aktivem Kill-Switch gar nicht erst sendet, prüfen die automatischen Tests
+(`test_client_kill_switch_blocks_every_risk_increasing_write`); das Skript
+ruft selbst keine Order-Methode auf.
+
+Die Datei wurde danach entfernt; `STOP_TRADING`, `live_confirmation.json`
+und `data/daily_notional/` existieren weder im Worktree noch im
+Hauptordner. Nicht abgedeckt: ein Lesezugriff gegen die echte Demo-API bei
+aktivem Kill-Switch (braucht `credentials.json`), etwa mit
+`touch STOP_TRADING && .venv/bin/python -m scripts.manual.demo_readonly_check; rm STOP_TRADING`.
+
 ## 3. Einmalige Go-Live-Bestätigung
 
 Jede Nicht-Dry-Run-Order (Demo wie Live) verlangt zusätzlich die Datei
@@ -139,8 +162,10 @@ Daniel; in diesem Repository wird `DRY_RUN` nicht umgestellt.
       Tageslimit) bewusst festgelegt und schriftlich begründet (Abschnitt 6,
       Stand 18.12.2026). Die Einzelaktien-Limits gelten nur für den
       LLM-Modus; soll er live gehen, brauchen sie eine eigene Begründung.
-- [ ] Kill-Switch manuell getestet (Datei und Umgebungsvariable) – Order
-      wird blockiert, Lesezugriffe funktionieren.
+- [x] Kill-Switch manuell getestet (Datei und Umgebungsvariable) – Order
+      wird blockiert, Lesezugriffe funktionieren. Getestet am 18.12.2026
+      mit `scripts/manual/check_kill_switch.py` (echte `SETTINGS`-Pfade und
+      Umgebung, Broker simuliert, Ergebnis in Abschnitt 2).
 - [ ] Reconciliation-Ablauf (`reconcile_pending_execution`) geübt; Umgang mit
       `data/order_execution_state.json` dokumentiert.
 - [ ] Zunächst Demo-Konto: eigene, bewusste Code-Änderung für
