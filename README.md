@@ -612,7 +612,8 @@ on its first run on or after that day of each month, or
 assets even when the rebalancing is not due. With `"buys": "most_underweight"`
 in the rule the money fills the largest shortfall first (until it matches the
 next one, then both), instead of every shortfall in proportion; with
-`"min_order": 25` smaller orders are skipped and their cash stays. The UCITS
+`"min_order": 25` smaller orders are skipped and their cash stays; an order
+that the risk limits cut below `min_order` is blocked the same way. The UCITS
 template sets both but no deposit, because the amount is personal. Orders then
 pass the portfolio risk limits as usual. In the dry run nothing moves: the
 holdings stay read-only, and the journal's `"deposit"` block (`amount`,
@@ -621,9 +622,13 @@ assumed. `report_dir/deposit-ledger.json` records each day a deposit was
 assumed and decides whether this month's deposit was already assumed; unlike
 the journals, which are named after the date of the prices, a day without new
 prices (an exchange holiday) cannot overwrite it. An unreadable ledger assumes
-no deposit. If the real deposit already shows up as cash in the
-holdings on that day (Trading 212 source with `invest_cash`), it is counted
-twice in that day's plan; pick a `day` before the money arrives.
+no deposit. Before assuming the scheduled deposit the bot compares the
+holdings' cash with the cash of the latest journal from an earlier day: if it
+rose by at least the deposit, the real money has arrived and is not assumed
+again (`"arrived"` in the journal's deposit block, `"arrived": true` in the
+ledger, which still counts it as this month's deposit). Without an earlier
+journal it is assumed as before. Another inflow of that size (a manual sale)
+also counts as arrived; the plan then spends only the cash that is there.
 
 Tax-aware rebalancing (opt-in): `"hard_band": 0.05` in the rule of the
 portfolio file (the UCITS template sets it) changes what happens when the
@@ -850,7 +855,23 @@ target weight + 5 points of the depot value, capped at 5,000 EUR; with stale
 prices or an unusable depot value every order is `BLOCKED`; cut orders are
 marked `LIMITED` or `BLOCKED`, and the journal records the limits that
 applied) and writes a dry-run journal
-`<report_dir>/dry-run-<date>.json`. It refuses to run unless `DRY_RUN` is
+`<report_dir>/dry-run-<date>.json`. Cash the plan meant to spend but the
+limits left over buys the underweight assets that had no planned order,
+largest shortfall first, up to their target value and within the same caps,
+`min_order` and costs; these orders follow the planned ones with
+`planned_quantity` 0 and the reason `added: cash left after limits`. A plan
+without a buy adds nothing. The journal holds `cash_after` (after the planned
+orders) and `cash_after_checked` (after the orders as checked, including fee
+and tax), both rounded to cents, and each order's `fee`. A run before 18:00
+Frankfurt time on the day of the last price (for example a manual `--once`
+during trading hours) may plan with today's unfinished bar: it logs a warning
+and sets `"provisional_prices": true`. Once the fixed position cap
+(5,000 EUR) lies below an asset's target plus the band of the depot value
+(for six equal weights from about 25,400 EUR), the run logs a warning and
+the journal's `"position_cap_warning"` names the assets and the depot value
+from which they can no longer reach their target (about 30,000 EUR); the
+weekly summary repeats it. It only warns: the limits stay as they are until
+a deliberate, approved change. It refuses to run unless `DRY_RUN` is
 True, imports neither the broker client nor the order executor, reads no
 credentials and sends no order. `--once` runs it a single time now; a run
 that fails on a network outage is retried (see the launchd notes above). The

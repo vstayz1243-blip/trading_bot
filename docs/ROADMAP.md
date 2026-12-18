@@ -401,6 +401,27 @@ gleich gewichtet.
   Tag als Cash im Bestand an, zählt der Plan es an diesem Tag doppelt. Die
   Mindestgröße prüft nur der Plan; eine Order, die erst die Limits kürzen,
   kann darunter fallen.
+- [x] Nachbesserungen (2026-12-17): Eine Order, die die Limits unter
+  `min_order` kürzen, wird blockiert. Ist der Cash im Bestand seit dem
+  letzten Journal eines früheren Tages um mindestens die Rate gestiegen,
+  gilt die Einzahlung als eingegangen und wird nicht zusätzlich angenommen
+  (Journal `"arrived"`, Ledger `"arrived": true`). Das Tageslimit der
+  Ausführungsschicht rechnet in EUR (Go-Live-Checkliste, Abschnitt 4).
+- [x] Nach dem Testlauf vom 17.12.2026: Geld, das die Limits von den
+  geplanten Käufen übrig lassen, kauft untergewichtete Titel ohne geplante
+  Order (größte Lücke zuerst, bis zum Ziel, innerhalb derselben Limits).
+  Das Journal zeigt zusätzlich `cash_after_checked` (Cash nach den
+  geprüften Orders), Beträge auf Cent gerundet, und markiert Kurse eines
+  Laufs vor 18:00 Uhr (Frankfurt) am Kurstag als vorläufig
+  (`"provisional_prices"`).
+- [x] Positions-Cap (entschieden 2026-12-17, Variante A): Der feste Cap
+  von 5.000 € bleibt. Er liegt ab etwa 30.000 € Depotwert unter dem
+  Zielwert je Titel; das Depot lag am 14.12. bei rund 4.900 €. Statt ihn
+  vorsorglich anzuheben, warnen Log, Journal (`"position_cap_warning"`) und
+  Wochenübersicht, sobald er unter Ziel + Band liegt (bei sechs gleichen
+  Gewichten ab etwa 25.400 €). Dann wird mit echten Zahlen neu entschieden,
+  etwa zwischen einem höheren festen Cap und einem Cap aus einem
+  bestätigten Depotwert; jede Änderung nur mit Freigabe.
 
 ## Stage 4: Momentum-Rotation (ausgewertet, verworfen)
 

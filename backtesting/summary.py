@@ -93,6 +93,9 @@ class RebalanceSummary:
     # succeeded run (from the first status file on, today excluded).
     run_statuses: tuple[RunStatusEntry, ...] = field(default_factory=tuple)
     missed_runs: tuple[date, ...] = field(default_factory=tuple)
+    # Early warning of the latest dry-run journal that the fixed position cap
+    # lies below target + band (see bot.rebalance_bot.position_cap_warning).
+    cap_warning: str | None = None
 
     def __post_init__(self) -> None:
         if self.start > self.end:
@@ -241,8 +244,24 @@ def summarize_reports(
         skipped=len(skipped),
         skipped_files=tuple(sorted(skipped)),
         unreadable_journals=tuple(unreadable),
+        cap_warning=_journal_cap_warning(report_dir, runs[-1].day) if runs else None,
         **run_status,
     )
+
+
+def _journal_cap_warning(report_dir: Path, day: date) -> str | None:
+    """The position-cap warning of the journal of ``day``, if it has one.
+
+    A missing or unreadable journal gives None; unreadable journals are
+    already listed through the order statuses.
+    """
+    path = report_dir / f"{JOURNAL_PREFIX}{day.isoformat()}.json"
+    try:
+        warning = json.loads(path.read_text(encoding="utf-8")).get("position_cap_warning")
+        message = warning.get("message") if isinstance(warning, dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return message if isinstance(message, str) and message else None
 
 
 def render_markdown(summary: RebalanceSummary) -> str:
@@ -342,6 +361,8 @@ def render_markdown(summary: RebalanceSummary) -> str:
         )
     for name in summary.unreadable_journals:
         warnings.append(f"Dry-Run-Journal nicht lesbar: {name}")
+    if summary.cap_warning:
+        warnings.append(summary.cap_warning)
     for asset in summary.outside_band:
         warnings.append(
             f"{asset.asset} liegt außerhalb des Bands ({asset.deviation_pp:+.2f} pp)."

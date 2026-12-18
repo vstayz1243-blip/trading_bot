@@ -48,10 +48,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from backtesting.cli import run_refresh
 from backtesting.portfolio_file import PortfolioFile, load_portfolio_file
-from backtesting.rebalance import RebalancePlan
+from backtesting.rebalance import Holdings, RebalancePlan, load_holdings_file
 from backtesting.run_health import check_run_health
 from config.risk_limits import (
     PORTFOLIO_RISK_LIMITS,
@@ -74,6 +75,9 @@ from config.settings import SETTINGS
 logger = logging.getLogger(__name__)
 
 DEFAULT_RUN_AT = time(22, 30)
+# Before this time (Frankfurt) today's daily bar may still be unfinished.
+MARKET_TIMEZONE = ZoneInfo("Europe/Berlin")
+PRICES_FINAL_AT = time(18, 0)
 JOURNAL_PREFIX = "dry-run-"
 # Every scheduled deposit a run assumed, by run date. Unlike the journals
 # (named after the date of the prices, so a day without new prices
@@ -103,6 +107,8 @@ class CheckedOrder:
     # (an estimate: the allowance makes the tax not strictly proportional).
     estimated_tax: float = 0.0
     realised_gain: float = 0.0
+    # Planned fee, scaled to the checked quantity.
+    fee: float = 0.0
 
 
 Limits = RiskLimits | PortfolioRiskLimits
@@ -180,7 +186,15 @@ def apply_risk_limits(
 
     Sales come first. When a sale is cut, it frees less cash than the plan
     assumed, so the buys are then scaled down to the cash that the cut
-    sales (plus the cash and deposit of the plan) actually provide.
+    sales (plus the cash and deposit of the plan) actually provide. An order
+    the limits cut below the rule's ``min_order`` is blocked, like the plan
+    skips such orders.
+
+    Cash the plan meant to spend but the limits left over goes to the
+    underweight assets without a planned order, largest shortfall first, up
+    to their target value and within the same caps (an ``"added"`` order
+    after the planned ones, ``planned_quantity`` 0). Without a planned buy
+    nothing is added: cash the plan keeps stays.
     """
     values = {row.asset: row.value for row in plan.rows}
     effective = effective_limits(plan, limits)
@@ -193,10 +207,17 @@ def apply_risk_limits(
         quantity = math.floor(notional / price / step + 1e-9) * step
         return round(quantity, limits.quantity_precision)
 
+    min_order = plan.rule.min_order
+
     def checked_order(order, quantity, reasons, position_cap=None) -> CheckedOrder:
         if effective.blocked:
             quantity, reasons = 0.0, [f"blocked: {effective.blocked}"]
         quantity = min(quantity, floor_quantity(order.notional, order.price) or quantity)
+        if reasons and 0 < quantity * order.price < min_order:
+            # The plan skips orders below min_order; an order the limits cut
+            # below it is skipped the same way (its cash stays).
+            quantity = 0.0
+            reasons = reasons + [f"below min_order {min_order:g} after limits"]
         share = quantity / order.quantity if order.quantity > 0 else 0.0
         if quantity <= 0:
             status = "BLOCKED"
@@ -218,6 +239,7 @@ def apply_risk_limits(
             position_cap=position_cap,
             estimated_tax=getattr(order, "estimated_tax", 0.0) * share,
             realised_gain=getattr(order, "realised_gain", 0.0) * share,
+            fee=getattr(order, "fee", 0.0) * share,
         )
 
     results: dict[int, CheckedOrder] = {}
@@ -264,7 +286,148 @@ def apply_risk_limits(
             order, floor_quantity(notional, order.price), reasons, position_cap
         )
 
-    return tuple(results[index] for index in range(len(plan.orders)))
+    checked = tuple(results[index] for index in range(len(plan.orders)))
+    if effective.blocked or not buys:
+        return checked
+
+    # Cash the planned buys were meant to use but the limits left over.
+    intended = sum(order.notional + order.fee for _, order, _, _, _ in buys)
+    spent = sum(results[index].notional + results[index].fee for index, *_ in buys)
+    leftover = min(intended, budget) - spent
+    rows = {row.asset: row for row in plan.rows}
+    reference = next(
+        (order for _, order, _, _, _ in buys
+         if order.notional > 0 and rows.get(order.asset) and rows[order.asset].price > 0),
+        None,
+    )
+    if leftover < min_order or reference is None:
+        return checked
+
+    # Same costs as the planned buys: price markup (slippage) and fee rate.
+    markup = reference.price / rows[reference.asset].price
+    fee_rate_added = reference.fee / reference.notional
+    planned_assets = {order.asset for order in plan.orders}
+    shortfalls = sorted(
+        (
+            (row.target_weight * plan.equity - row.value, row)
+            for row in plan.rows
+            if row.asset not in planned_assets and row.price > 0
+        ),
+        key=lambda item: -item[0],
+    )
+    added = []
+    for shortfall, row in shortfalls:
+        if shortfall <= 0 or leftover < min_order:
+            break
+        price = row.price * markup
+        position_cap = effective.position_cap(row.asset)
+        notional = min(
+            shortfall,
+            leftover / (1 + fee_rate_added),
+            order_cap,
+            max(position_cap - row.value, 0.0),
+        )
+        quantity = floor_quantity(notional, price)
+        notional = quantity * price
+        if quantity <= 0 or notional < min_order:
+            continue
+        fee = notional * fee_rate_added
+        leftover -= notional + fee
+        added.append(
+            CheckedOrder(
+                side="BUY",
+                asset=row.asset,
+                planned_quantity=0.0,
+                planned_notional=0.0,
+                quantity=quantity,
+                notional=notional,
+                price=price,
+                status="OK",
+                reason="added: cash left after limits",
+                order_cap=order_cap,
+                position_cap=position_cap,
+                fee=fee,
+            )
+        )
+    return checked + tuple(added)
+
+
+def cash_after_limits(plan: RebalancePlan, checked: tuple[CheckedOrder, ...]) -> float:
+    """Cash left after the orders as checked against the limits (in EUR).
+
+    Unlike ``plan.cash_after`` this counts only what the checked orders
+    would move: cash and deposit, plus sales after fee and tax, minus buys
+    with fee.
+    """
+    cash = plan.cash + plan.contribution
+    for order in checked:
+        if order.side == "SELL":
+            cash += order.notional - order.fee - order.estimated_tax
+        else:
+            cash -= order.notional + order.fee
+    return cash
+
+
+def _eur(value: float) -> str:
+    """``12345.6`` as ``12.346`` (German thousands separator, whole euros)."""
+    return f"{value:,.0f}".replace(",", ".")
+
+
+def position_cap_warning(plan: RebalancePlan, limits: Limits) -> dict[str, Any] | None:
+    """Early warning that the fixed position cap starts to shape the portfolio.
+
+    The portfolio limits cap each position at ``max_position_value`` EUR.
+    Once that is below an asset's target plus the rebalancing band (of the
+    depot value), the cap can stop the asset before it even leaves its band;
+    a little later it lies below the target itself and the asset can never
+    reach it. Returns the details and a German message, or None while the
+    cap is above target + band for every asset (or for fixed limits and an
+    unusable depot value). Changes no limit.
+    """
+    if not isinstance(limits, PortfolioRiskLimits):
+        return None
+    equity = plan.equity
+    if isinstance(equity, bool) or not math.isfinite(equity) or equity <= 0 or not plan.rows:
+        return None
+    cap = limits.max_position_value
+    band = plan.rule.band
+    assets = [
+        row.asset for row in plan.rows if cap < (row.target_weight + band) * equity
+    ]
+    if not assets:
+        return None
+    largest = max(row.target_weight for row in plan.rows)
+    below_target_from = cap / largest if largest > 0 else None
+    message = (
+        f"Fester Positions-Cap {_eur(cap)} € liegt unter Ziel + Band "
+        f"({band * 100:g} Punkte) für {len(assets)} Titel bei {_eur(equity)} € "
+        "Depotwert."
+    )
+    if below_target_from is not None:
+        message += (
+            f" Ab {_eur(below_target_from)} € Depotwert erreichen sie ihr Ziel "
+            "nicht mehr."
+        )
+    message += " Cap überprüfen (Freigabe nötig, docs/proposals/risk-limits-2026-12-14.md)."
+    return {
+        "position_cap": cap,
+        "equity": equity,
+        "band": band,
+        "assets": assets,
+        "below_target_from": below_target_from,
+        "message": message,
+    }
+
+
+def prices_provisional(as_of: datetime, now: datetime) -> bool:
+    """Whether the plan's prices may still be today's unfinished bar.
+
+    True if the last price date is today (in Frankfurt) and it is before
+    ``PRICES_FINAL_AT`` there (Xetra closes 17:30, data arrive delayed). A
+    naive ``now`` counts as local time.
+    """
+    local = now.astimezone(MARKET_TIMEZONE)
+    return as_of.date() >= local.date() and local.time() < PRICES_FINAL_AT
 
 
 def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
@@ -324,6 +487,34 @@ def scheduled_deposit(portfolio: PortfolioFile, today: date) -> float:
     return float(deposit.amount)
 
 
+def deposit_arrived(report_dir: Path, today: date, cash: float, amount: float) -> bool:
+    """Whether the holdings' ``cash`` already contains a deposit of ``amount``.
+
+    Compares ``cash`` with the cash of the latest dry-run journal written
+    on an earlier day. In the dry run no order moves money, so a rise of at
+    least ``amount`` means the real deposit has arrived; assuming it as well
+    would count it twice. Without such a journal nothing is detected. Other
+    inflows (a manual sale) can also trigger it; the plan then assumes
+    no deposit, which never spends money that is not there.
+    """
+    latest: tuple[float, float] | None = None
+    for path in Path(report_dir).glob(f"{JOURNAL_PREFIX}*.json"):
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+            ran_at = datetime.fromisoformat(journal["generated_at"])
+            previous = float(journal["cash"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if ran_at.date() >= today or not math.isfinite(previous):
+            continue
+        stamp = ran_at.timestamp()
+        if latest is None or stamp > latest[0]:
+            latest = (stamp, previous)
+    if latest is None:
+        return False
+    return cash - latest[1] >= amount - 0.005
+
+
 def _read_deposit_ledger(report_dir: Path) -> list[dict[str, Any]]:
     """Entries of the deposit ledger; [] if there is none.
 
@@ -346,12 +537,19 @@ def _read_deposit_ledger(report_dir: Path) -> list[dict[str, Any]]:
 
 
 def record_deposit(
-    report_dir: Path, day: date, every: str, on: str | None, amount: float
+    report_dir: Path,
+    day: date,
+    every: str,
+    on: str | None,
+    amount: float,
+    arrived: bool = False,
 ) -> Path:
     """Note in the ledger that the run of ``day`` assumed this deposit.
 
-    A second run on the same day replaces that day's entry. The file is
-    written atomically.
+    ``arrived`` marks a deposit that was not assumed because it already
+    showed up as cash; it still counts as this period's deposit. A second
+    run on the same day replaces that day's entry. The file is written
+    atomically.
     """
     path = Path(report_dir) / DEPOSIT_LEDGER
     try:
@@ -371,7 +569,10 @@ def record_deposit(
             and entry.get("on") == on
         )
     ]
-    entries.append({"date": day.isoformat(), "every": every, "on": on, "amount": float(amount)})
+    entry = {"date": day.isoformat(), "every": every, "on": on, "amount": float(amount)}
+    if arrived:
+        entry["arrived"] = True
+    entries.append(entry)
     entries.sort(key=lambda entry: entry["date"])
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
@@ -459,10 +660,23 @@ class RebalanceBot:
         portfolio = load_portfolio_file(self.portfolio_path)
         run_day = self.clock().date()
         scheduled = scheduled_deposit(portfolio, run_day)
-        contribution = scheduled + self.deposit
         options: dict[str, Any] = {}
         if self.holdings_loader is not None:
             options["holdings_loader"] = self.holdings_loader
+        arrived = 0.0
+        if scheduled > 0:
+            holdings = self._load_holdings(portfolio)
+            if holdings is not None:
+                # Plan with exactly the holdings that were checked.
+                options["holdings_loader"] = lambda: holdings
+                if deposit_arrived(portfolio.report_dir, run_day, holdings.cash, scheduled):
+                    logger.info(
+                        "Einzahlung von %.2f EUR ist bereits als Cash im Bestand; "
+                        "sie wird nicht zusätzlich angenommen.",
+                        scheduled,
+                    )
+                    arrived, scheduled = scheduled, 0.0
+        contribution = scheduled + self.deposit
         if contribution > 0:
             # Only planned: the deposit is added to the plan's cash, nothing moves.
             options["contribution"] = contribution
@@ -474,6 +688,19 @@ class RebalanceBot:
         logger.info("Rebalancing-Plan %s: %s", plan.as_of.date(), plan.reason)
         if plan.stale:
             logger.warning("Die Kursdaten sind veraltet; der Plan ist unsicher.")
+        provisional = prices_provisional(plan.as_of, self.clock())
+        if provisional:
+            logger.warning(
+                "Kurse vom %s sind vorläufig: Lauf vor %s Uhr (Frankfurt), der "
+                "Tageskurs kann sich noch ändern. Der reguläre Lauf ist um %s.",
+                plan.as_of.date(),
+                PRICES_FINAL_AT.strftime("%H:%M"),
+                DEFAULT_RUN_AT.strftime("%H:%M"),
+            )
+        cash_checked = cash_after_limits(plan, checked)
+        cap_warning = position_cap_warning(plan, self.limits)
+        if cap_warning is not None:
+            logger.warning(cap_warning["message"])
         for order in checked:
             logger.info(
                 "DRY-RUN (nicht gesendet): %s %s %.6f ~ %.2f | %s (%s)",
@@ -493,23 +720,27 @@ class RebalanceBot:
             "plan_report": str(plan_path),
             "as_of": plan.as_of.isoformat(),
             "stale": plan.stale,
+            "provisional_prices": provisional,
             "due": plan.due,
             "reason": plan.reason,
             "deposit": {
                 "amount": plan.contribution,
                 "scheduled": scheduled,
                 "one_off": self.deposit,
-                "every": portfolio.deposit.every if scheduled else None,
+                "every": portfolio.deposit.every if scheduled or arrived else None,
                 "on": (
                     portfolio.deposit.on.isoformat()
-                    if scheduled and portfolio.deposit.on
+                    if (scheduled or arrived) and portfolio.deposit.on
                     else None
                 ),
+                "arrived": arrived,
                 "assumed": plan.contribution > 0,
                 "note": DEPOSIT_NOTE if plan.contribution > 0 else None,
             },
             "cash": plan.cash,
-            "cash_after": plan.cash_after,
+            # Cash after the planned orders and after the orders as checked.
+            "cash_after": round(plan.cash_after, 2),
+            "cash_after_checked": round(cash_checked, 2),
             "estimated_tax": plan.estimated_tax,
             # Tax of the orders as checked against the limits (estimate).
             "estimated_tax_checked": sum(order.estimated_tax for order in checked),
@@ -520,6 +751,7 @@ class RebalanceBot:
                 "allowance_left": plan.allowance_left,
             },
             "risk_limits": limits_journal(plan, self.limits),
+            "position_cap_warning": cap_warning,
             "orders": [
                 {
                     "side": order.side,
@@ -535,6 +767,7 @@ class RebalanceBot:
                     "position_cap": order.position_cap,
                     "estimated_tax": order.estimated_tax,
                     "realised_gain": order.realised_gain,
+                    "fee": order.fee,
                 }
                 for order in checked
             ],
@@ -543,15 +776,33 @@ class RebalanceBot:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(journal, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         logger.info("Dry-Run-Journal: %s", path)
-        if scheduled > 0:
+        if scheduled > 0 or arrived > 0:
             record_deposit(
                 portfolio.report_dir,
                 run_day,
                 portfolio.deposit.every,
                 portfolio.deposit.on.isoformat() if portfolio.deposit.on else None,
-                scheduled,
+                scheduled or arrived,
+                arrived=arrived > 0,
             )
         return path
+
+    def _load_holdings(self, portfolio: PortfolioFile) -> Holdings | None:
+        """The holdings the plan will use, or None if they cannot be read.
+
+        Only used to see whether a deposit already arrived; on an error the
+        run goes on as before and the refresh reads (and reports) them.
+        """
+        try:
+            if self.holdings_loader is not None:
+                return self.holdings_loader()
+            return load_holdings_file(portfolio.holdings_file)
+        except Exception as exc:  # noqa: BLE001 - the refresh reports it
+            logger.warning(
+                "Bestand vorab nicht lesbar (%s); Einzahlung ohne Abgleich angenommen.",
+                type(exc).__name__,
+            )
+            return None
 
     async def run_guarded(self) -> Path:
         """Run once; retry network failures, record and report the outcome.
